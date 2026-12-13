@@ -110,9 +110,21 @@
   }
   .code-head button { padding: 2px 8px; font-size: 11px; }
   .code-wrap pre { margin: 0; padding: 12px; overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.45; }
+  button.active {
+    background: var(--accent-dim); color: var(--accent); border-color: rgba(56, 189, 248, 0.45);
+  }
   .think {
-    margin: 0 0 10px; padding: 8px 12px; border-left: 2px solid var(--border);
-    color: var(--muted); font-size: 13px; white-space: pre-wrap; background: rgba(255,255,255,0.02);
+    margin: 0 0 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    border-radius: 8px; background: rgba(56, 189, 248, 0.05); overflow: hidden;
+  }
+  .think summary {
+    padding: 7px 12px; cursor: pointer; font-size: 12px; font-weight: 600;
+    color: var(--accent); user-select: none; list-style: none;
+  }
+  .think summary::-webkit-details-marker { display: none; }
+  .think-body {
+    padding: 4px 12px 10px; color: var(--muted); font-size: 13px;
+    line-height: 1.5; white-space: pre-wrap; border-top: 1px solid rgba(38, 50, 68, 0.6);
   }
 
   footer {
@@ -141,6 +153,7 @@
     </div>
     <div class="actions">
       <span id="live-pill" class="pill">0 tok/s</span>
+      <button id="btn-think" class="active" type="button" title="Toggle model thinking">Think: On</button>
       <button id="btn-settings" type="button">Settings</button>
       <button id="btn-clear" type="button">New Chat</button>
     </div>
@@ -154,7 +167,7 @@
       <input id="opt-temp" type="number" min="0" max="2" step="0.05" value="0">
     </label>
     <label class="field num">Max Tokens
-      <input id="opt-max" type="number" min="-1" max="15360" step="128" value="2048">
+      <input id="opt-max" type="number" min="-1" max="15360" step="128" value="4096">
     </label>
   </section>
 
@@ -189,7 +202,15 @@
   let history = [];
   let ctxLimit = 15360;
   let totalUsed = 0;
+  let thinkEnabled = true;
   let controller = null;
+  const thinkBtn = $('btn-think');
+
+  thinkBtn.addEventListener('click', () => {
+    thinkEnabled = !thinkEnabled;
+    thinkBtn.textContent = thinkEnabled ? 'Think: On' : 'Think: Off';
+    thinkBtn.classList.toggle('active', thinkEnabled);
+  });
 
   async function initProps() {
     try {
@@ -325,6 +346,25 @@
     controller = new AbortController();
     setBusy(true);
 
+    let thinkDetails = null;
+    let thinkSummary = null;
+    let thinkBody = null;
+    const answerEl = document.createElement('div');
+    bubble.appendChild(answerEl);
+
+    function ensureThinkBox() {
+      if (thinkDetails) return;
+      thinkDetails = document.createElement('details');
+      thinkDetails.className = 'think';
+      thinkDetails.open = true;
+      thinkSummary = document.createElement('summary');
+      thinkSummary.textContent = 'Thinking...';
+      thinkBody = document.createElement('div');
+      thinkBody.className = 'think-body';
+      thinkDetails.append(thinkSummary, thinkBody);
+      bubble.insertBefore(thinkDetails, answerEl);
+    }
+
     try {
       const temp = parseFloat($('opt-temp').value);
       const maxTokens = parseInt($('opt-max').value, 10);
@@ -332,7 +372,8 @@
         messages: reqMessages,
         stream: true,
         timings_per_token: true,
-        temperature: Number.isFinite(temp) ? temp : 0
+        temperature: Number.isFinite(temp) ? temp : 0,
+        chat_template_kwargs: { enable_thinking: thinkEnabled }
       };
       if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_tokens = maxTokens;
 
@@ -360,19 +401,26 @@
           if (payload === '[DONE]') continue;
           const chunk = JSON.parse(payload);
           const delta = chunk.choices?.[0]?.delta;
-          if (delta?.reasoning_content) reasoning += delta.reasoning_content;
-          if (delta?.content) answer += delta.content;
-          if (chunk.timings) lastTimings = chunk.timings;
-          if (delta?.content || delta?.reasoning_content) {
-            bubble.innerHTML = (reasoning ? `<div class="think">${escapeHtml(reasoning)}</div>` : '') + renderMarkdown(answer);
+          if (delta?.reasoning_content) {
+            reasoning += delta.reasoning_content;
+            ensureThinkBox();
+            thinkBody.textContent = reasoning;
             scroller.scrollTop = scroller.scrollHeight;
           }
+          if (delta?.content) {
+            answer += delta.content;
+            if (thinkSummary) thinkSummary.textContent = 'Thought Process';
+            answerEl.innerHTML = renderMarkdown(answer);
+            scroller.scrollTop = scroller.scrollHeight;
+          }
+          if (chunk.timings) lastTimings = chunk.timings;
           if (lastTimings?.predicted_per_second) {
             pill.textContent = `${lastTimings.predicted_per_second.toFixed(1)} tok/s`;
             stats.textContent = formatTimings(lastTimings);
           }
         }
       }
+      if (thinkSummary && !answer) thinkSummary.textContent = 'Thought Process';
       if (answer) history.push({ role: 'assistant', content: answer });
       if (lastTimings) stats.textContent = formatTimings(lastTimings);
     } catch (err) {

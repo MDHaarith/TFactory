@@ -469,7 +469,7 @@ void run(const Options& opt) {
         }
         addDefault({"-ctk", "--cache-type-k"}, {"-ctk", defaultKv});
         addDefault({"-ctv", "--cache-type-v"}, {"-ctv", defaultKv});
-        addDefault({"-rea", "--reasoning"}, {"--reasoning", "off"});
+        addDefault({"-rea", "--reasoning"}, {"--reasoning", "auto"});
         addDefault({"--temp"}, {"--temp", "0.7"});
         addDefault({"--top-p"}, {"--top-p", "0.8"});
         addDefault({"--top-k"}, {"--top-k", "20"});
