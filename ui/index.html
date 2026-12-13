@@ -110,7 +110,16 @@
   }
   .code-head button { padding: 2px 8px; font-size: 11px; }
   .code-wrap pre { margin: 0; padding: 12px; overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.45; }
-  button.active {
+  button.active, select.active {
+    background: var(--accent-dim); color: var(--accent); border-color: rgba(56, 189, 248, 0.45);
+  }
+  select.think-select {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 13px; cursor: pointer;
+    transition: border-color 0.15s, background 0.15s; font-family: var(--sans);
+  }
+  select.think-select:hover { border-color: var(--accent); }
+  select.think-select.active {
     background: var(--accent-dim); color: var(--accent); border-color: rgba(56, 189, 248, 0.45);
   }
   .think {
@@ -153,7 +162,13 @@
     </div>
     <div class="actions">
       <span id="live-pill" class="pill">0 tok/s</span>
-      <button id="btn-think" class="active" type="button" title="Toggle model thinking">Think: On</button>
+      <select id="think-mode" class="think-select active" title="Thinking depth and token budget">
+        <option value="off">Think: Off</option>
+        <option value="low">Think: Low (256)</option>
+        <option value="medium" selected>Think: Med (768)</option>
+        <option value="high">Think: High (2048)</option>
+        <option value="max">Think: Max</option>
+      </select>
       <button id="btn-settings" type="button">Settings</button>
       <button id="btn-clear" type="button">New Chat</button>
     </div>
@@ -202,14 +217,18 @@
   let history = [];
   let ctxLimit = 15360;
   let totalUsed = 0;
-  let thinkEnabled = true;
   let controller = null;
-  const thinkBtn = $('btn-think');
+  const THINK_MODES = {
+    off:    { enable: false, budget: 0 },
+    low:    { enable: true,  budget: 256 },
+    medium: { enable: true,  budget: 768 },
+    high:   { enable: true,  budget: 2048 },
+    max:    { enable: true,  budget: -1 },
+  };
+  const thinkSelect = $('think-mode');
 
-  thinkBtn.addEventListener('click', () => {
-    thinkEnabled = !thinkEnabled;
-    thinkBtn.textContent = thinkEnabled ? 'Think: On' : 'Think: Off';
-    thinkBtn.classList.toggle('active', thinkEnabled);
+  thinkSelect.addEventListener('change', () => {
+    thinkSelect.classList.toggle('active', thinkSelect.value !== 'off');
   });
 
   async function initProps() {
@@ -368,13 +387,15 @@
     try {
       const temp = parseFloat($('opt-temp').value);
       const maxTokens = parseInt($('opt-max').value, 10);
+      const mode = THINK_MODES[thinkSelect.value] || THINK_MODES.medium;
       const body = {
         messages: reqMessages,
         stream: true,
         timings_per_token: true,
         temperature: Number.isFinite(temp) ? temp : 0,
-        chat_template_kwargs: { enable_thinking: thinkEnabled }
+        chat_template_kwargs: { enable_thinking: mode.enable }
       };
+      if (mode.enable) body.reasoning_budget_tokens = mode.budget;
       if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_tokens = maxTokens;
 
       const res = await fetch('/v1/chat/completions', {
