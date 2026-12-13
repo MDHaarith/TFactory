@@ -1,0 +1,134 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint fusion_flags;
+    uint base_work_group_y;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+} p;
+
+layout(binding = 0) readonly buffer A   { uvec4 data_a[]; };
+layout(binding = 1) readonly buffer B   { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D  { float data_d[]; };
+layout(binding = 3) writeonly buffer Q8 { uint data_q8[]; };
+layout(binding = 4) readonly buffer F1  { float data_f1[]; };
+
+shared float smem_val[32];
+
+void main() {
+    const uint sg_id = gl_SubgroupID;          // 0..31 (32 rows per workgroup)
+    const uint lane  = gl_SubgroupInvocationID; // 0..15
+    const uint row   = gl_WorkGroupID.x * 32u + sg_id;
+    const uint n_groups = p.ncols >> 9u;
+    const uint row_u4   = n_groups * 34u;
+
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        const uint x4_u4 = (g * 4u + (lane >> 2u)) * 9u;
+        const uint sub   = lane & 3u;
+        const float d_b  = unpackHalf2x16(data_b[x4_u4][sub]).x;
+        const uvec4 xb0  = data_b[x4_u4 + 1u + 2u * sub];
+        const uvec4 xb1  = data_b[x4_u4 + 2u + 2u * sub];
+
+        const uint wg_u4 = (2u * row * row_u4) + g * 34u;
+        const uint wu_u4 = wg_u4 + row_u4;
+
+        const vec2 sg_sc_p = unpackHalf2x16(data_a[wg_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+        const float d_ag = ((lane & 1u) == 0u) ? sg_sc_p.x : sg_sc_p.y;
+        const uvec4 wg0 = data_a[wg_u4 + 2u + lane];
+        const uvec4 wg1 = data_a[wg_u4 + 18u + lane];
+
+        int sg = 0;
+        sg += dotPacked4x8EXT(int(wg0.x), int(xb0.x));
+        sg += dotPacked4x8EXT(int(wg0.y), int(xb0.y));
+        sg += dotPacked4x8EXT(int(wg0.z), int(xb0.z));
+        sg += dotPacked4x8EXT(int(wg0.w), int(xb0.w));
+        sg += dotPacked4x8EXT(int(wg1.x), int(xb1.x));
+        sg += dotPacked4x8EXT(int(wg1.y), int(xb1.y));
+        sg += dotPacked4x8EXT(int(wg1.z), int(xb1.z));
+        sg += dotPacked4x8EXT(int(wg1.w), int(xb1.w));
+        acc_g += (float(sg) * d_ag) * d_b;
+
+        const vec2 su_sc_p = unpackHalf2x16(data_a[wu_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+        const float d_au = ((lane & 1u) == 0u) ? su_sc_p.x : su_sc_p.y;
+        const uvec4 wu0 = data_a[wu_u4 + 2u + lane];
+        const uvec4 wu1 = data_a[wu_u4 + 18u + lane];
+
+        int su = 0;
+        su += dotPacked4x8EXT(int(wu0.x), int(xb0.x));
+        su += dotPacked4x8EXT(int(wu0.y), int(xb0.y));
+        su += dotPacked4x8EXT(int(wu0.z), int(xb0.z));
+        su += dotPacked4x8EXT(int(wu0.w), int(xb0.w));
+        su += dotPacked4x8EXT(int(wu1.x), int(xb1.x));
+        su += dotPacked4x8EXT(int(wu1.y), int(xb1.y));
+        su += dotPacked4x8EXT(int(wu1.z), int(xb1.z));
+        su += dotPacked4x8EXT(int(wu1.w), int(xb1.w));
+        acc_u += (float(su) * d_au) * d_b;
+    }
+
+    const float g_val = subgroupAdd(acc_g);
+    const float u_val = subgroupAdd(acc_u);
+    const float val   = (g_val / (1.0 + exp(-g_val))) * u_val;
+
+    if (lane == 0u) {
+        data_d[row] = val;
+        smem_val[sg_id] = val;
+    }
+
+    if ((p.fusion_flags & 0x100u) != 0u) {
+        barrier();
+        if (sg_id == 0u) {
+            const float v0 = smem_val[lane];
+            const float v1 = smem_val[lane + 16u];
+            const float amax = subgroupMax(max(abs(v0), abs(v1)));
+            const float sum_v = subgroupAdd(v0 + v1);
+            const float d = amax / 127.0;
+            const float dinv = (d != 0.0) ? (1.0 / d) : 0.0;
+
+            const int q0 = int(round(v0 * dinv));
+            const int q1 = int(round(v1 * dinv));
+
+            const int q0_1 = subgroupShuffleXor(q0, 1u);
+            const int q0_2 = subgroupShuffleXor(q0, 2u);
+            const int q0_3 = subgroupShuffleXor(q0, 3u);
+            const int q1_1 = subgroupShuffleXor(q1, 1u);
+            const int q1_2 = subgroupShuffleXor(q1, 2u);
+            const int q1_3 = subgroupShuffleXor(q1, 3u);
+
+            const uint b_idx = gl_WorkGroupID.x;
+            const uint x4_u = (b_idx >> 2u) * 36u;
+            const uint sub  = b_idx & 3u;
+
+            if ((lane & 3u) == 0u) {
+                const uint w_idx = lane >> 2u;
+                data_q8[x4_u + 4u + sub * 8u + w_idx] =
+                    (uint(q0) & 0xffu) | ((uint(q0_1) & 0xffu) << 8u) |
+                    ((uint(q0_2) & 0xffu) << 16u) | ((uint(q0_3) & 0xffu) << 24u);
+                data_q8[x4_u + 4u + sub * 8u + 4u + w_idx] =
+                    (uint(q1) & 0xffu) | ((uint(q1_1) & 0xffu) << 8u) |
+                    ((uint(q1_2) & 0xffu) << 16u) | ((uint(q1_3) & 0xffu) << 24u);
+            }
+            if (lane == 0u) {
+                data_q8[x4_u + sub] = packHalf2x16(vec2(d, sum_v * d));
+            }
+        }
+    }
+}

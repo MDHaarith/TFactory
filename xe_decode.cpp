@@ -1,0 +1,627 @@
+#include "xe_decode.hpp"
+#include "xe_pack.hpp"
+#include "ggml-impl.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <thread>
+#include <unordered_set>
+
+const uint32_t xe_shader[] = {
+#include "xe_q8.inc"
+};
+const size_t xe_shader_size = sizeof(xe_shader);
+
+const uint32_t xe_swiglu_shader[] = {
+#include "xe_swiglu.inc"
+};
+const size_t xe_swiglu_shader_size = sizeof(xe_swiglu_shader);
+
+const uint32_t xe_qkv_shader[] = {
+#include "xe_qkv.inc"
+};
+const size_t xe_qkv_shader_size = sizeof(xe_qkv_shader);
+
+const uint32_t xe_rms_q8_shader[] = {
+#include "xe_rms_q8.inc"
+};
+const size_t xe_rms_q8_shader_size = sizeof(xe_rms_q8_shader);
+
+const uint32_t xe_fa_decode_shader[] = {
+#include "xe_fa_decode.inc"
+};
+const size_t xe_fa_decode_shader_size = sizeof(xe_fa_decode_shader);
+
+const uint32_t xe_fa_reduce_shader[] = {
+#include "xe_fa_reduce.inc"
+};
+const size_t xe_fa_reduce_shader_size = sizeof(xe_fa_reduce_shader);
+
+uint32_t xe_rows() {
+    return 2;
+}
+
+bool xe_supported(const vk_device& device) {
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->uma &&
+           device->integer_dot_signed && device->integer_dot_product &&
+           device->subgroup_arithmetic && device->subgroup_shuffle &&
+           device->subgroup_ballot &&
+           device->subgroup_size_control &&
+           device->subgroup_require_full_support &&
+           device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16 &&
+           !std::getenv("TFACTORY_STOCK");
+}
+
+bool xe_eligible_weight(ggml_backend_vk_context* ctx, const ggml_tensor* weight) {
+    return weight && weight->type == GGML_TYPE_Q8_0 &&
+           ggml_is_matrix(weight) &&
+           weight->ne[0] % 512 == 0 && weight->ne[1] % xe_rows() == 0 &&
+           ggml_nbytes(weight) <= ctx->device->properties.limits.maxStorageBufferRange &&
+           ggml_is_contiguous(weight) &&
+           weight->buffer && ggml_backend_buffer_get_usage(weight->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           xe_supported(ctx->device);
+}
+
+bool xe_decode_matrix(ggml_backend_vk_context* ctx, const ggml_tensor* weight, const ggml_tensor* input) {
+    if (!input || input->type != GGML_TYPE_F32 || !ggml_is_vector(input) || !ggml_is_contiguous(input))
+        return false;
+    return xe_eligible_weight(ctx, weight);
+}
+
+static bool xe_swiglu_weights_match(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index,
+                                    const ggml_tensor*& gateWeight, const ggml_tensor*& upWeight) {
+    if (index + 2 >= graph->n_nodes ||
+        graph->nodes[index]->op != GGML_OP_MUL_MAT ||
+        graph->nodes[index + 1]->op != GGML_OP_MUL_MAT ||
+        graph->nodes[index + 2]->op != GGML_OP_GLU)
+        return false;
+    const auto* glu = graph->nodes[index + 2];
+    const auto* gate = glu->src[0];
+    const auto* up = glu->src[1];
+    const auto* a = graph->nodes[index];
+    const auto* b = graph->nodes[index + 1];
+    if (!((a == gate && b == up) || (a == up && b == gate)) ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) ||
+        glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+        gate->src[1] != up->src[1] || gate->src[2] || up->src[2] ||
+        gate->src[0]->ne[0] % 512 || gate->src[0]->ne[1] % 32 ||
+        !ggml_are_same_shape(gate->src[0], up->src[0]) || std::getenv("TF_NO_FUSION"))
+        return false;
+    if (!xe_eligible_weight(ctx, gate->src[0]) || !xe_eligible_weight(ctx, up->src[0]) ||
+        !ggml_can_fuse_subgraph(graph, index, {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU}, {index + 2}))
+        return false;
+    gateWeight = gate->src[0];
+    upWeight = up->src[0];
+    return true;
+}
+
+bool xe_can_fuse_swiglu(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index) {
+    const ggml_tensor* gw = nullptr;
+    const ggml_tensor* uw = nullptr;
+    if (!xe_swiglu_weights_match(ctx, graph, index, gw, uw))
+        return false;
+    const auto* gate = graph->nodes[index + 2]->src[0];
+    return xe_decode_matrix(ctx, gate->src[0], gate->src[1]) &&
+           xe_decode_matrix(ctx, uw, gate->src[1]);
+}
+
+static bool xe_qkv_triple_match(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index,
+                                bool checkVector) {
+    if (index + 2 >= graph->n_nodes || std::getenv("TF_NO_FUSION"))
+        return false;
+    const auto* n0 = graph->nodes[index];
+    const auto* n1 = graph->nodes[index + 1];
+    const auto* n2 = graph->nodes[index + 2];
+    if (n0->op != GGML_OP_MUL_MAT || n1->op != GGML_OP_MUL_MAT || n2->op != GGML_OP_MUL_MAT)
+        return false;
+    if (n0->src[2] || n1->src[2] || n2->src[2])
+        return false;
+    if (n0->src[1] != n1->src[1] || n0->src[1] != n2->src[1])
+        return false;
+    const auto* w0 = n0->src[0];
+    const auto* w1 = n1->src[0];
+    const auto* w2 = n2->src[0];
+    if (w0->ne[0] != w1->ne[0] || w0->ne[0] != w2->ne[0])
+        return false;
+    if (w0 == w1 || w0 == w2 || w1 == w2)
+        return false;
+    const bool ok = checkVector
+        ? (xe_decode_matrix(ctx, w0, n0->src[1]) && xe_eligible_weight(ctx, w1) && xe_eligible_weight(ctx, w2))
+        : (xe_eligible_weight(ctx, w0) && xe_eligible_weight(ctx, w1) && xe_eligible_weight(ctx, w2));
+    if (!ok)
+        return false;
+    const size_t align = std::max<size_t>(256, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+    if ((ggml_nbytes(w0) % align) != 0 || (ggml_nbytes(w1) % align) != 0)
+        return false;
+    if (ggml_nbytes(w0) + ggml_nbytes(w1) + ggml_nbytes(w2) > ctx->device->properties.limits.maxStorageBufferRange)
+        return false;
+    return ggml_can_fuse_subgraph(graph, index,
+        {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT}, {index, index + 1, index + 2});
+}
+
+bool xe_can_fuse_qkv(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index) {
+    return xe_qkv_triple_match(ctx, graph, index, true);
+}
+
+static vk_buffer xe_alloc_host_buffer(ggml_backend_vk_context* ctx, size_t size) {
+    const auto cached =
+        vk::MemoryPropertyFlagBits::eDeviceLocal |
+        vk::MemoryPropertyFlagBits::eHostVisible |
+        vk::MemoryPropertyFlagBits::eHostCoherent |
+        vk::MemoryPropertyFlagBits::eHostCached;
+    const auto uncached =
+        vk::MemoryPropertyFlagBits::eDeviceLocal |
+        vk::MemoryPropertyFlagBits::eHostVisible |
+        vk::MemoryPropertyFlagBits::eHostCoherent;
+    vk_buffer buf = ggml_vk_create_buffer_check(ctx->device, size, cached, uncached);
+    if (!buf || !buf->ptr) {
+        buf = ggml_vk_create_buffer_check(ctx->device, size, uncached);
+    }
+    return buf;
+}
+
+static size_t xe_pack_align(ggml_backend_vk_context* ctx) {
+    return std::max<size_t>(256, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+}
+
+static size_t xe_align_up(size_t val, size_t align) {
+    return (val + align - 1) & ~(align - 1);
+}
+
+namespace {
+
+struct PackTask {
+    void* dst = nullptr;
+    const void* src0 = nullptr;
+    const void* src1 = nullptr;
+    size_t rowBegin = 0;
+    size_t rowEnd = 0;
+    size_t cols = 0;
+    bool interleaved = false;
+};
+
+static void xe_run_pack_tasks(const std::vector<PackTask>& tasks) {
+    if (tasks.empty()) return;
+
+    size_t totalBytes = 0;
+    for (const auto& t : tasks) {
+        const size_t rowBytes = (t.cols / 512) * 544 * (t.interleaved ? 2 : 1);
+        totalBytes += (t.rowEnd - t.rowBegin) * rowBytes;
+    }
+
+    auto run_task = [](const PackTask& t) {
+        if (t.interleaved) {
+            xe_pack_q8_interleaved(t.dst, t.src0, t.src1, t.rowBegin, t.rowEnd, t.cols);
+        } else {
+            xe_pack_q8_rows(t.dst, t.src0, t.rowBegin, t.rowEnd, t.cols);
+        }
+    };
+
+    const size_t nThreads = (tasks.size() >= 2 && totalBytes >= (256u << 10))
+        ? std::min<size_t>(4, tasks.size())
+        : 1;
+
+    if (nThreads <= 1) {
+        for (const auto& t : tasks) run_task(t);
+        return;
+    }
+
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> workers;
+    workers.reserve(nThreads - 1);
+    for (size_t i = 0; i < nThreads - 1; ++i) {
+        workers.emplace_back([&]() {
+            while (true) {
+                const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= tasks.size()) break;
+                run_task(tasks[idx]);
+            }
+        });
+    }
+    while (true) {
+        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= tasks.size()) break;
+        run_task(tasks[idx]);
+    }
+    for (auto& w : workers) w.join();
+}
+
+static void xe_enqueue_matrix_tasks(std::vector<PackTask>& tasks, void* dst, const void* src0, const void* src1,
+                                    size_t rows, size_t cols, bool interleaved) {
+    constexpr size_t SLICE_ROWS = 4096;
+    for (size_t r = 0; r < rows; r += SLICE_ROWS) {
+        tasks.push_back({dst, src0, src1, r, std::min(rows, r + SLICE_ROWS), cols, interleaved});
+    }
+}
+
+} // namespace
+
+void xe_prepare_weights(ggml_backend_vk_context* ctx, const ggml_cgraph* graph) {
+    if (!ctx || !graph || !xe_supported(ctx->device)) return;
+    auto& xe = *static_cast<XeContext*>(ctx);
+
+    bool needWork = xe.packed.empty() && xe.packed_glu.empty();
+    if (!needWork) {
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            const auto* n = graph->nodes[i];
+            if (n->op != GGML_OP_MUL_MAT) continue;
+            const ggml_tensor* gw = nullptr;
+            const ggml_tensor* uw = nullptr;
+            if (xe_swiglu_weights_match(ctx, graph, i, gw, uw)) {
+                auto itg = xe.packed_glu.find({gw, uw});
+                if (itg == xe.packed_glu.end() || (!itg->second.ready && xe_decode_matrix(ctx, gw, n->src[1]))) {
+                    needWork = true;
+                    break;
+                }
+                i += 2;
+                continue;
+            }
+            const auto* w = n->src[0];
+            if (xe_eligible_weight(ctx, w)) {
+                auto it = xe.packed.find(w);
+                if (it == xe.packed.end() || (!it->second.ready && xe_decode_matrix(ctx, w, n->src[1]))) {
+                    needWork = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!needWork) return;
+
+    const size_t align = xe_pack_align(ctx);
+
+    struct PendingSingle {
+        const ggml_tensor* w;
+        size_t offset;
+        size_t bytes;
+    };
+    struct PendingGlu {
+        std::pair<const ggml_tensor*, const ggml_tensor*> key;
+        size_t offset;
+        size_t bytes;
+    };
+
+    std::vector<PendingSingle> pendingSingles;
+    std::vector<PendingGlu> pendingGlus;
+    std::unordered_set<const ggml_tensor*> queuedSingles;
+    std::unordered_set<std::pair<const ggml_tensor*, const ggml_tensor*>, XePairHash> queuedGlus;
+    size_t pendingBytes = 0;
+
+    auto queue_single = [&](const ggml_tensor* w, bool alignStart) {
+        if (xe.packed.count(w) || !queuedSingles.insert(w).second) return;
+        if (alignStart) pendingBytes = xe_align_up(pendingBytes, align);
+        const size_t sz = ggml_nbytes(w);
+        pendingSingles.push_back({w, pendingBytes, sz});
+        pendingBytes += sz;
+    };
+
+    // Pass 1: discover all eligible weights and group QKV / SwiGLU contiguously in graph order
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor* gw = nullptr;
+        const ggml_tensor* uw = nullptr;
+        if (xe_swiglu_weights_match(ctx, graph, i, gw, uw)) {
+            const std::pair<const ggml_tensor*, const ggml_tensor*> key{gw, uw};
+            if (!xe.packed_glu.count(key) && queuedGlus.insert(key).second) {
+                pendingBytes = xe_align_up(pendingBytes, align);
+                const size_t sz = ggml_nbytes(gw) * 2;
+                pendingGlus.push_back({key, pendingBytes, sz});
+                pendingBytes += sz;
+            }
+            i += 2;
+            continue;
+        }
+        if (xe_qkv_triple_match(ctx, graph, i, false)) {
+            const auto* w0 = graph->nodes[i]->src[0];
+            const auto* w1 = graph->nodes[i + 1]->src[0];
+            const auto* w2 = graph->nodes[i + 2]->src[0];
+            // Allocate [w0 | w1 | w2] back-to-back in exact graph order when all three are new
+            const bool anyQueued = xe.packed.count(w0) || queuedSingles.count(w0) ||
+                                   xe.packed.count(w1) || queuedSingles.count(w1) ||
+                                   xe.packed.count(w2) || queuedSingles.count(w2);
+            queue_single(w0, true);
+            queue_single(w1, anyQueued);
+            queue_single(w2, anyQueued);
+            i += 2;
+            continue;
+        }
+        const auto* node = graph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT && xe_eligible_weight(ctx, node->src[0])) {
+            queue_single(node->src[0], true);
+        }
+    }
+
+    // Allocate one single arena for all newly discovered matrices
+    if (pendingBytes > 0) {
+        const size_t maxBuf = std::min<size_t>(ctx->device->max_memory_allocation_size,
+                                               ctx->device->max_buffer_size);
+        const size_t allocSize = xe_align_up(pendingBytes, align);
+        if (allocSize <= maxBuf) {
+            vk_buffer buf = xe_alloc_host_buffer(ctx, allocSize);
+            if (buf && buf->ptr) {
+                xe.arenas.push_back(buf);
+                for (const auto& s : pendingSingles) {
+                    xe.packed.emplace(s.w, XeWeightSlot{{buf, s.offset, s.bytes}, false});
+                }
+                for (const auto& g : pendingGlus) {
+                    xe.packed_glu.emplace(g.key, XeWeightSlot{{buf, g.offset, g.bytes}, false});
+                }
+            }
+        } else {
+            // Fallback chunked allocation if exceeding max buffer limit
+            vk_buffer cur;
+            size_t curOff = 0;
+            auto ensure_chunk = [&](size_t need) -> vk_buffer {
+                if (!cur || curOff + need > cur->size) {
+                    const size_t chunkSz = std::max<size_t>(256ULL << 20, xe_align_up(need, align));
+                    cur = xe_alloc_host_buffer(ctx, chunkSz);
+                    if (cur && cur->ptr) xe.arenas.push_back(cur);
+                    curOff = 0;
+                }
+                return cur;
+            };
+            for (const auto& s : pendingSingles) {
+                curOff = xe_align_up(curOff, align);
+                vk_buffer b = ensure_chunk(s.bytes);
+                if (b && b->ptr) {
+                    xe.packed.emplace(s.w, XeWeightSlot{{b, curOff, s.bytes}, false});
+                    curOff += s.bytes;
+                }
+            }
+            for (const auto& g : pendingGlus) {
+                curOff = xe_align_up(curOff, align);
+                vk_buffer b = ensure_chunk(g.bytes);
+                if (b && b->ptr) {
+                    xe.packed_glu.emplace(g.key, XeWeightSlot{{b, curOff, g.bytes}, false});
+                    curOff += g.bytes;
+                }
+            }
+        }
+    }
+
+    // Pass 2: collect packing work only for active decode matrices in this graph
+    std::vector<PackTask> tasks;
+    std::vector<XeWeightSlot*> packedSlots;
+    std::unordered_set<XeWeightSlot*> scheduled;
+
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const auto* node = graph->nodes[i];
+        const ggml_tensor* gw = nullptr;
+        const ggml_tensor* uw = nullptr;
+        if (xe_swiglu_weights_match(ctx, graph, i, gw, uw)) {
+            const auto* x = graph->nodes[i]->src[1];
+            if (xe_decode_matrix(ctx, gw, x)) {
+                auto it = xe.packed_glu.find({gw, uw});
+                if (it != xe.packed_glu.end() && !it->second.ready && scheduled.insert(&it->second).second) {
+                    vk_subbuffer sg = ggml_vk_tensor_subbuffer(ctx, gw);
+                    vk_subbuffer su = ggml_vk_tensor_subbuffer(ctx, uw);
+                    if (sg.buffer && sg.buffer->ptr && su.buffer && su.buffer->ptr) {
+                        const void* pGate = static_cast<const uint8_t*>(sg.buffer->ptr) + sg.offset;
+                        const void* pUp   = static_cast<const uint8_t*>(su.buffer->ptr) + su.offset;
+                        void* dst = static_cast<uint8_t*>(it->second.sub.buffer->ptr) + it->second.sub.offset;
+                        xe_enqueue_matrix_tasks(tasks, dst, pGate, pUp, gw->ne[1], gw->ne[0], true);
+                        packedSlots.push_back(&it->second);
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT && xe_decode_matrix(ctx, node->src[0], node->src[1])) {
+            auto it = xe.packed.find(node->src[0]);
+            if (it != xe.packed.end() && !it->second.ready && scheduled.insert(&it->second).second) {
+                vk_subbuffer src = ggml_vk_tensor_subbuffer(ctx, node->src[0]);
+                if (src.buffer && src.buffer->ptr) {
+                    const void* srcPtr = static_cast<const uint8_t*>(src.buffer->ptr) + src.offset;
+                    void* dstPtr = static_cast<uint8_t*>(it->second.sub.buffer->ptr) + it->second.sub.offset;
+                    xe_enqueue_matrix_tasks(tasks, dstPtr, srcPtr, nullptr, node->src[0]->ne[1], node->src[0]->ne[0], false);
+                    packedSlots.push_back(&it->second);
+                }
+            }
+        }
+    }
+
+    if (!tasks.empty()) {
+        xe_run_pack_tasks(tasks);
+        for (XeWeightSlot* slot : packedSlots) {
+            slot->ready = true;
+        }
+    }
+}
+
+vk_subbuffer xe_weights(ggml_backend_vk_context* ctx, const ggml_tensor* weight, vk_subbuffer source) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    auto it = xe.packed.find(weight);
+    if (it != xe.packed.end()) {
+        if (!it->second.ready && source.buffer && source.buffer->ptr) {
+            std::vector<PackTask> tasks;
+            const void* srcPtr = static_cast<const uint8_t*>(source.buffer->ptr) + source.offset;
+            void* dstPtr = static_cast<uint8_t*>(it->second.sub.buffer->ptr) + it->second.sub.offset;
+            xe_enqueue_matrix_tasks(tasks, dstPtr, srcPtr, nullptr, weight->ne[1], weight->ne[0], false);
+            xe_run_pack_tasks(tasks);
+            it->second.ready = true;
+        }
+        return it->second.sub;
+    }
+
+    const size_t align = xe_pack_align(ctx);
+    const size_t bytes = ggml_nbytes(weight);
+    const size_t need = xe_align_up(bytes, align);
+    if (!xe.arena || xe.used + need > xe.arena->size) {
+        const size_t chunk = std::max<size_t>(32ULL << 20, need);
+        xe.arena = xe_alloc_host_buffer(ctx, chunk);
+        if (xe.arena) xe.arenas.push_back(xe.arena);
+        xe.used = 0;
+    }
+
+    const size_t offset = xe.used;
+    xe.used += need;
+    vk_subbuffer sub{xe.arena, offset, bytes};
+    if (source.buffer && source.buffer->ptr && xe.arena && xe.arena->ptr) {
+        std::vector<PackTask> tasks;
+        const void* srcPtr = static_cast<const uint8_t*>(source.buffer->ptr) + source.offset;
+        void* dstPtr = static_cast<uint8_t*>(xe.arena->ptr) + offset;
+        xe_enqueue_matrix_tasks(tasks, dstPtr, srcPtr, nullptr, weight->ne[1], weight->ne[0], false);
+        xe_run_pack_tasks(tasks);
+    }
+    xe.packed.emplace(weight, XeWeightSlot{sub, true});
+    return sub;
+}
+
+vk_subbuffer xe_interleaved_weights(ggml_backend_vk_context* ctx, const ggml_tensor* glu) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    const auto* gw = glu->src[0]->src[0];
+    const auto* uw = glu->src[1]->src[0];
+    const std::pair<const ggml_tensor*, const ggml_tensor*> key{gw, uw};
+    auto it = xe.packed_glu.find(key);
+    if (it != xe.packed_glu.end()) {
+        if (!it->second.ready) {
+            vk_subbuffer sg = ggml_vk_tensor_subbuffer(ctx, gw);
+            vk_subbuffer su = ggml_vk_tensor_subbuffer(ctx, uw);
+            std::vector<PackTask> tasks;
+            const void* pGate = static_cast<const uint8_t*>(sg.buffer->ptr) + sg.offset;
+            const void* pUp   = static_cast<const uint8_t*>(su.buffer->ptr) + su.offset;
+            void* dst = static_cast<uint8_t*>(it->second.sub.buffer->ptr) + it->second.sub.offset;
+            xe_enqueue_matrix_tasks(tasks, dst, pGate, pUp, gw->ne[1], gw->ne[0], true);
+            xe_run_pack_tasks(tasks);
+            it->second.ready = true;
+        }
+        return it->second.sub;
+    }
+
+    const size_t align = xe_pack_align(ctx);
+    const size_t bytes = ggml_nbytes(gw) * 2;
+    const size_t need = xe_align_up(bytes, align);
+    if (!xe.arena || xe.used + need > xe.arena->size) {
+        const size_t chunk = std::max<size_t>(32ULL << 20, need);
+        xe.arena = xe_alloc_host_buffer(ctx, chunk);
+        if (xe.arena) xe.arenas.push_back(xe.arena);
+        xe.used = 0;
+    }
+    const size_t offset = xe.used;
+    xe.used += need;
+    vk_subbuffer sub{xe.arena, offset, bytes};
+    vk_subbuffer sg = ggml_vk_tensor_subbuffer(ctx, gw);
+    vk_subbuffer su = ggml_vk_tensor_subbuffer(ctx, uw);
+    std::vector<PackTask> tasks;
+    const void* pGate = static_cast<const uint8_t*>(sg.buffer->ptr) + sg.offset;
+    const void* pUp   = static_cast<const uint8_t*>(su.buffer->ptr) + su.offset;
+    void* dst = static_cast<uint8_t*>(xe.arena->ptr) + offset;
+    xe_enqueue_matrix_tasks(tasks, dst, pGate, pUp, gw->ne[1], gw->ne[0], true);
+    xe_run_pack_tasks(tasks);
+    xe.packed_glu.emplace(key, XeWeightSlot{sub, true});
+    return sub;
+}
+
+vk_subbuffer xe_qkv_weights(ggml_backend_vk_context* ctx, const ggml_tensor* q,
+                            const ggml_tensor* v, const ggml_tensor* k) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    vk_subbuffer sq = xe_weights(ctx, q, ggml_vk_tensor_subbuffer(ctx, q));
+    vk_subbuffer sv = xe_weights(ctx, v, ggml_vk_tensor_subbuffer(ctx, v));
+    vk_subbuffer sk = xe_weights(ctx, k, ggml_vk_tensor_subbuffer(ctx, k));
+    if (sq.buffer == sv.buffer && sq.buffer == sk.buffer &&
+        sv.offset == sq.offset + sq.size && sk.offset == sv.offset + sv.size) {
+        return {sq.buffer, sq.offset, sq.size + sv.size + sk.size};
+    }
+
+    const XeQkvKey key{q, v, k};
+    auto it = xe.packed_qkv.find(key);
+    if (it != xe.packed_qkv.end()) return it->second;
+
+    const size_t align = xe_pack_align(ctx);
+    const size_t bytes = sq.size + sv.size + sk.size;
+    const size_t need = xe_align_up(bytes, align);
+    if (!xe.arena || xe.used + need > xe.arena->size) {
+        const size_t chunk = std::max<size_t>(32ULL << 20, need);
+        xe.arena = xe_alloc_host_buffer(ctx, chunk);
+        if (xe.arena) xe.arenas.push_back(xe.arena);
+        xe.used = 0;
+    }
+    const size_t offset = xe.used;
+    xe.used += need;
+    vk_subbuffer sub{xe.arena, offset, bytes};
+    if (xe.arena && xe.arena->ptr) {
+        auto* dst = static_cast<uint8_t*>(xe.arena->ptr) + offset;
+        std::memcpy(dst, static_cast<const uint8_t*>(sq.buffer->ptr) + sq.offset, sq.size);
+        std::memcpy(dst + sq.size, static_cast<const uint8_t*>(sv.buffer->ptr) + sv.offset, sv.size);
+        std::memcpy(dst + sq.size + sv.size, static_cast<const uint8_t*>(sk.buffer->ptr) + sk.offset, sk.size);
+    }
+    xe.packed_qkv.emplace(key, sub);
+    return sub;
+}
+
+const ggml_tensor* xe_base_tensor(const ggml_tensor* t) {
+    while (t && t->view_src && t->view_offs == 0 && ggml_nelements(t) == ggml_nelements(t->view_src)) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+void xe_act_clear(ggml_backend_vk_context* ctx) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    xe.act_tensors[0] = nullptr;
+    xe.act_tensors[1] = nullptr;
+    xe.act_just_wrote = nullptr;
+    xe.act_write_slot = 0;
+}
+
+void xe_act_invalidate(ggml_backend_vk_context* ctx, const ggml_tensor* written) {
+    if (!written) return;
+    auto& xe = *static_cast<XeContext*>(ctx);
+    const ggml_tensor* base = xe_base_tensor(written);
+    for (int s = 0; s < 2; ++s) {
+        if (xe.act_tensors[s] &&
+            (xe.act_tensors[s] == base ||
+             (xe.act_tensors[s]->data && base->data && xe.act_tensors[s]->data == base->data))) {
+            xe.act_tensors[s] = nullptr;
+        }
+    }
+}
+
+void xe_act_step_end(ggml_backend_vk_context* ctx, const ggml_cgraph* cgraph, int node_idx) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    for (int k = 0; k <= ctx->num_additional_fused_ops; ++k) {
+        if ((ctx->fused_ops_write_mask & (1 << k)) != 0) {
+            const ggml_tensor* n = cgraph->nodes[node_idx + k];
+            if (!ggml_op_is_empty(n->op) && xe_base_tensor(n) != xe.act_just_wrote) {
+                xe_act_invalidate(ctx, n);
+            }
+        }
+    }
+    xe.act_just_wrote = nullptr;
+}
+
+static bool xe_ensure_act_buf(XeContext& xe) {
+    if (xe.act_buf) return true;
+    const auto devOnly = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    xe.act_buf = ggml_vk_create_buffer_check(xe.device, 2 * XE_ACT_SLOT_BYTES, devOnly);
+    return static_cast<bool>(xe.act_buf);
+}
+
+bool xe_act_lookup(ggml_backend_vk_context* ctx, const ggml_tensor* t, vk_subbuffer& out) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    const ggml_tensor* base = xe_base_tensor(t);
+    if (!base) return false;
+    for (int s = 0; s < 2; ++s) {
+        if (xe.act_tensors[s] == base) {
+            if (!xe_ensure_act_buf(xe)) return false;
+            out = {xe.act_buf, size_t(s) * XE_ACT_SLOT_BYTES, XE_ACT_SLOT_BYTES};
+            return true;
+        }
+    }
+    return false;
+}
+
+vk_subbuffer xe_act_acquire(ggml_backend_vk_context* ctx, const ggml_tensor* dst, const ggml_tensor* avoid) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    if (!xe_ensure_act_buf(xe)) return {nullptr, 0, 0};
+    const ggml_tensor* avoidBase = xe_base_tensor(avoid);
+    uint32_t slot = xe.act_write_slot;
+    if (avoidBase && xe.act_tensors[slot] == avoidBase) {
+        slot ^= 1u;
+    }
+    xe.act_write_slot = slot ^ 1u;
+    const ggml_tensor* base = xe_base_tensor(dst);
+    xe.act_tensors[slot] = base;
+    xe.act_just_wrote = base;
+    return {xe.act_buf, size_t(slot) * XE_ACT_SLOT_BYTES, XE_ACT_SLOT_BYTES};
+}

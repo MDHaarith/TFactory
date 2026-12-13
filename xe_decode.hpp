@@ -1,0 +1,99 @@
+#pragma once
+#include "ggml-vulkan-common.h"
+#include <cstdint>
+#include <functional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+static constexpr size_t XE_ACT_SLOT_BYTES = 16384;
+
+struct XePairHash {
+    size_t operator()(const std::pair<const ggml_tensor*, const ggml_tensor*>& p) const noexcept {
+        size_t h1 = std::hash<const void*>{}(p.first);
+        size_t h2 = std::hash<const void*>{}(p.second);
+        return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+struct XeQkvKey {
+    const ggml_tensor* q;
+    const ggml_tensor* v;
+    const ggml_tensor* k;
+    bool operator==(const XeQkvKey& o) const noexcept {
+        return q == o.q && v == o.v && k == o.k;
+    }
+};
+
+struct XeQkvHash {
+    size_t operator()(const XeQkvKey& x) const noexcept {
+        size_t h = std::hash<const void*>{}(x.q);
+        h ^= std::hash<const void*>{}(x.v) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<const void*>{}(x.k) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct XeWeightSlot {
+    vk_subbuffer sub{};
+    bool ready = false;
+};
+
+struct XeContext : ggml_backend_vk_context {
+    std::unordered_map<const ggml_tensor*, XeWeightSlot> packed;
+    std::unordered_map<std::pair<const ggml_tensor*, const ggml_tensor*>, XeWeightSlot, XePairHash> packed_glu;
+    std::unordered_map<XeQkvKey, vk_subbuffer, XeQkvHash> packed_qkv;
+    std::vector<vk_buffer> arenas;
+    vk_buffer arena;
+    size_t used = 0;
+
+    vk_buffer act_buf;
+    const ggml_tensor* act_tensors[2] = {};
+    const ggml_tensor* act_just_wrote = nullptr;
+    uint32_t act_write_slot = 0;
+};
+
+bool xe_can_fuse_swiglu(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
+bool xe_can_fuse_qkv(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
+vk_subbuffer xe_interleaved_weights(ggml_backend_vk_context* ctx, const ggml_tensor* glu);
+vk_subbuffer xe_qkv_weights(ggml_backend_vk_context* ctx, const ggml_tensor* q,
+                            const ggml_tensor* v, const ggml_tensor* k);
+void xe_prepare_weights(ggml_backend_vk_context* ctx, const ggml_cgraph* graph);
+
+const ggml_tensor* xe_base_tensor(const ggml_tensor* t);
+void xe_act_clear(ggml_backend_vk_context* ctx);
+void xe_act_invalidate(ggml_backend_vk_context* ctx, const ggml_tensor* written);
+void xe_act_step_end(ggml_backend_vk_context* ctx, const ggml_cgraph* cgraph, int node_idx);
+bool xe_act_lookup(ggml_backend_vk_context* ctx, const ggml_tensor* t, vk_subbuffer& out);
+vk_subbuffer xe_act_acquire(ggml_backend_vk_context* ctx, const ggml_tensor* dst, const ggml_tensor* avoid = nullptr);
+
+extern const uint32_t xe_swiglu_shader[];
+extern const size_t xe_swiglu_shader_size;
+extern const uint32_t xe_qkv_shader[];
+extern const size_t xe_qkv_shader_size;
+extern const uint32_t xe_rms_q8_shader[];
+extern const size_t xe_rms_q8_shader_size;
+extern const uint32_t xe_fa_decode_shader[];
+extern const size_t xe_fa_decode_shader_size;
+extern const uint32_t xe_fa_reduce_shader[];
+extern const size_t xe_fa_reduce_shader_size;
+
+struct vk_xe_fa_decode_pc {
+    uint32_t kv;
+    uint32_t split_k;
+    uint32_t flags;
+    float scale;
+    uint32_t q_head_vec4;
+    uint32_t k_row_u32;
+    uint32_t k_head_u32;
+    uint32_t v_row_u32;
+    uint32_t v_head_u32;
+    uint32_t n_kv_heads;
+};
+bool xe_supported(const vk_device& device);
+bool xe_eligible_weight(ggml_backend_vk_context* ctx, const ggml_tensor* weight);
+bool xe_decode_matrix(ggml_backend_vk_context* ctx, const ggml_tensor* weight, const ggml_tensor* input);
+vk_subbuffer xe_weights(ggml_backend_vk_context* ctx, const ggml_tensor* weight, vk_subbuffer source);
+extern const uint32_t xe_shader[];
+extern const size_t xe_shader_size;
+uint32_t xe_rows();

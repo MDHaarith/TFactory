@@ -1,0 +1,89 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    float eps;
+    uint emit_q8;
+    uint unused;
+} p;
+
+layout(binding = 0) readonly buffer A  { float data_a[]; };
+layout(binding = 1) readonly buffer B  { float data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 3) writeonly buffer Q8 { uint data_q8[]; };
+
+shared float smem_ss[8];
+
+void main() {
+    const uint sg_id = gl_SubgroupID;           // 0..7 (8 * 128 = 1024)
+    const uint lane  = gl_SubgroupInvocationID; // 0..15
+
+    float v0[4], v1[4];
+    float w0[4], w1[4];
+    float ss = 0.0;
+
+    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+        const uint idx0 = sg_id * 128u + b * 32u + lane;
+        const uint idx1 = idx0 + 16u;
+        v0[b] = data_a[idx0];
+        v1[b] = data_a[idx1];
+        w0[b] = data_b[idx0];
+        w1[b] = data_b[idx1];
+        ss += v0[b] * v0[b] + v1[b] * v1[b];
+    }
+
+    const float sg_ss = subgroupAdd(ss);
+    if (lane == 0u) {
+        smem_ss[sg_id] = sg_ss;
+    }
+    barrier();
+
+    const float tot_ss = (smem_ss[0] + smem_ss[1]) + (smem_ss[2] + smem_ss[3]) +
+                         (smem_ss[4] + smem_ss[5]) + (smem_ss[6] + smem_ss[7]);
+    const float inv_rms = inversesqrt(tot_ss / float(p.ncols) + p.eps);
+    const uint x4_u = sg_id * 36u;
+
+    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+        const float y0 = (v0[b] * inv_rms) * w0[b];
+        const float y1 = (v1[b] * inv_rms) * w1[b];
+        const uint idx0 = sg_id * 128u + b * 32u + lane;
+        data_d[idx0]       = y0;
+        data_d[idx0 + 16u] = y1;
+
+        if (p.emit_q8 != 0u) {
+            const float amax = subgroupMax(max(abs(y0), abs(y1)));
+            const float sum_v = subgroupAdd(y0 + y1);
+            const float d = amax / 127.0;
+            const float dinv = (d != 0.0) ? (1.0 / d) : 0.0;
+
+            const int q0 = int(round(y0 * dinv));
+            const int q1 = int(round(y1 * dinv));
+
+            const int q0_1 = subgroupShuffleXor(q0, 1u);
+            const int q0_2 = subgroupShuffleXor(q0, 2u);
+            const int q0_3 = subgroupShuffleXor(q0, 3u);
+            const int q1_1 = subgroupShuffleXor(q1, 1u);
+            const int q1_2 = subgroupShuffleXor(q1, 2u);
+            const int q1_3 = subgroupShuffleXor(q1, 3u);
+
+            if ((lane & 3u) == 0u) {
+                const uint w_idx = lane >> 2u;
+                data_q8[x4_u + 4u + b * 8u + w_idx] =
+                    (uint(q0) & 0xffu) | ((uint(q0_1) & 0xffu) << 8u) |
+                    ((uint(q0_2) & 0xffu) << 16u) | ((uint(q0_3) & 0xffu) << 24u);
+                data_q8[x4_u + 4u + b * 8u + 4u + w_idx] =
+                    (uint(q1) & 0xffu) | ((uint(q1_1) & 0xffu) << 8u) |
+                    ((uint(q1_2) & 0xffu) << 16u) | ((uint(q1_3) & 0xffu) << 24u);
+            }
+            if (lane == 0u) {
+                data_q8[x4_u + b] = packHalf2x16(vec2(d, sum_v * d));
+            }
+        }
+    }
+}

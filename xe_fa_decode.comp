@@ -1,0 +1,243 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint kv;
+    uint split_k;
+    uint flags;       // bit0: K is Q8_0, bit1: V is Q8_0, bit2: write Q8_1_X4
+    float scale;
+    uint q_head_vec4; // nbq2 / 16
+    uint k_row_u32;   // nbk1 / 4
+    uint k_head_u32;  // nbk2 / 4
+    uint v_row_u32;   // nbv1 / 4
+    uint v_head_u32;  // nbv2 / 4
+    uint n_kv_heads;
+} p;
+
+layout(binding = 0) readonly buffer Q  { vec4 data_q[]; };
+layout(binding = 1) readonly buffer K  { uint data_k[]; };
+layout(binding = 2) readonly buffer V  { uint data_v[]; };
+layout(binding = 3) readonly buffer M  { uint data_m[]; };
+layout(binding = 4) writeonly buffer D { vec4 data_d[]; };
+layout(binding = 5) writeonly buffer Q8 { uint data_q8[]; };
+layout(binding = 6) writeonly buffer SK { float data_sk[]; };
+
+shared float smem_m[8][2];
+shared float smem_l[8][2];
+shared vec4 smem_o[8][2][32];
+
+void load_kv_f16(bool is_v, uint pos, uint kvh, uint lane, out vec4 out0, out vec4 out1) {
+    if (is_v) {
+        const uint row_u = pos * p.v_row_u32 + kvh * p.v_head_u32 + lane * 4u;
+        out0 = vec4(unpackHalf2x16(data_v[row_u + 0u]), unpackHalf2x16(data_v[row_u + 1u]));
+        out1 = vec4(unpackHalf2x16(data_v[row_u + 2u]), unpackHalf2x16(data_v[row_u + 3u]));
+    } else {
+        const uint row_u = pos * p.k_row_u32 + kvh * p.k_head_u32 + lane * 4u;
+        out0 = vec4(unpackHalf2x16(data_k[row_u + 0u]), unpackHalf2x16(data_k[row_u + 1u]));
+        out1 = vec4(unpackHalf2x16(data_k[row_u + 2u]), unpackHalf2x16(data_k[row_u + 3u]));
+    }
+}
+
+void load_kv_q8(bool is_v, uint pos, uint kvh, uint lane, out vec4 out0, out vec4 out1) {
+    const uint b = lane >> 2u;
+    const uint sub = lane & 3u;
+    const uint w_sc = (b * 17u) >> 1u;
+    uint u0, u1;
+    float d_sc;
+    if (is_v) {
+        const uint row_u = pos * p.v_row_u32 + kvh * p.v_head_u32;
+        const uint sc_word = data_v[row_u + w_sc];
+        d_sc = ((b & 1u) == 0u) ? unpackHalf2x16(sc_word).x : unpackHalf2x16(sc_word).y;
+        if ((b & 1u) != 0u) {
+            u0 = data_v[row_u + w_sc + 1u + sub * 2u];
+            u1 = data_v[row_u + w_sc + 2u + sub * 2u];
+        } else {
+            const uint uw0 = data_v[row_u + w_sc + sub * 2u];
+            const uint uw1 = data_v[row_u + w_sc + sub * 2u + 1u];
+            const uint uw2 = data_v[row_u + w_sc + sub * 2u + 2u];
+            u0 = (uw0 >> 16u) | (uw1 << 16u);
+            u1 = (uw1 >> 16u) | (uw2 << 16u);
+        }
+    } else {
+        const uint row_u = pos * p.k_row_u32 + kvh * p.k_head_u32;
+        const uint sc_word = data_k[row_u + w_sc];
+        d_sc = ((b & 1u) == 0u) ? unpackHalf2x16(sc_word).x : unpackHalf2x16(sc_word).y;
+        if ((b & 1u) != 0u) {
+            u0 = data_k[row_u + w_sc + 1u + sub * 2u];
+            u1 = data_k[row_u + w_sc + 2u + sub * 2u];
+        } else {
+            const uint uw0 = data_k[row_u + w_sc + sub * 2u];
+            const uint uw1 = data_k[row_u + w_sc + sub * 2u + 1u];
+            const uint uw2 = data_k[row_u + w_sc + sub * 2u + 2u];
+            u0 = (uw0 >> 16u) | (uw1 << 16u);
+            u1 = (uw1 >> 16u) | (uw2 << 16u);
+        }
+    }
+    out0 = vec4(bitfieldExtract(int(u0), 0, 8), bitfieldExtract(int(u0), 8, 8),
+                bitfieldExtract(int(u0), 16, 8), bitfieldExtract(int(u0), 24, 8)) * d_sc;
+    out1 = vec4(bitfieldExtract(int(u1), 0, 8), bitfieldExtract(int(u1), 8, 8),
+                bitfieldExtract(int(u1), 16, 8), bitfieldExtract(int(u1), 24, 8)) * d_sc;
+}
+
+void main() {
+    const uint kvh   = gl_WorkGroupID.x / p.split_k;
+    const uint sp    = gl_WorkGroupID.x % p.split_k;
+    const uint sg_id = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+
+    const vec4 q0a = data_q[(2u * kvh) * p.q_head_vec4 + lane * 2u];
+    const vec4 q0b = data_q[(2u * kvh) * p.q_head_vec4 + lane * 2u + 1u];
+    const vec4 q1a = data_q[(2u * kvh + 1u) * p.q_head_vec4 + lane * 2u];
+    const vec4 q1b = data_q[(2u * kvh + 1u) * p.q_head_vec4 + lane * 2u + 1u];
+
+    float m0 = -1.0e30, l0 = 0.0;
+    float m1 = -1.0e30, l1 = 0.0;
+    vec4 o0a = vec4(0.0), o0b = vec4(0.0);
+    vec4 o1a = vec4(0.0), o1b = vec4(0.0);
+
+    const bool k_q8 = (p.flags & 1u) != 0u;
+    const bool v_q8 = (p.flags & 2u) != 0u;
+    const uint step = p.split_k * 128u;
+
+    for (uint pos_base = (sp * 8u + sg_id) * 16u; pos_base < p.kv; pos_base += step) {
+        float tm = -65504.0;
+        if (pos_base + lane < p.kv) {
+            const uint p_idx = pos_base + lane;
+            const uint pair = data_m[p_idx >> 1u];
+            tm = ((p_idx & 1u) == 0u) ? unpackHalf2x16(pair).x : unpackHalf2x16(pair).y;
+        }
+        uint active_bits = subgroupBallot(tm > -65000.0).x;
+        while (active_bits != 0u) {
+            const uint t = uint(findLSB(active_bits));
+            active_bits &= active_bits - 1u;
+            const uint p_idx = pos_base + t;
+            const float m_t = subgroupShuffle(tm, t);
+
+            vec4 k0, k1;
+            if (k_q8) load_kv_q8(false, p_idx, kvh, lane, k0, k1);
+            else      load_kv_f16(false, p_idx, kvh, lane, k0, k1);
+
+            const float s0 = subgroupAdd(dot(q0a, k0) + dot(q0b, k1)) * p.scale + m_t;
+            const float s1 = subgroupAdd(dot(q1a, k0) + dot(q1b, k1)) * p.scale + m_t;
+
+            const float m0_new = max(m0, s0);
+            const float a0 = exp(m0 - m0_new);
+            const float w0 = exp(s0 - m0_new);
+            l0 = l0 * a0 + w0;
+            m0 = m0_new;
+
+            const float m1_new = max(m1, s1);
+            const float a1 = exp(m1 - m1_new);
+            const float w1 = exp(s1 - m1_new);
+            l1 = l1 * a1 + w1;
+            m1 = m1_new;
+
+            vec4 v0, v1;
+            if (v_q8) load_kv_q8(true, p_idx, kvh, lane, v0, v1);
+            else      load_kv_f16(true, p_idx, kvh, lane, v0, v1);
+
+            o0a = o0a * a0 + w0 * v0;
+            o0b = o0b * a0 + w0 * v1;
+            o1a = o1a * a1 + w1 * v0;
+            o1b = o1b * a1 + w1 * v1;
+        }
+    }
+
+    if (lane == 0u) {
+        smem_m[sg_id][0] = m0;
+        smem_l[sg_id][0] = l0;
+        smem_m[sg_id][1] = m1;
+        smem_l[sg_id][1] = l1;
+    }
+    if (l0 > 0.0) {
+        smem_o[sg_id][0][lane * 2u]      = o0a;
+        smem_o[sg_id][0][lane * 2u + 1u] = o0b;
+    }
+    if (l1 > 0.0) {
+        smem_o[sg_id][1][lane * 2u]      = o1a;
+        smem_o[sg_id][1][lane * 2u + 1u] = o1b;
+    }
+    barrier();
+
+    if (sg_id < 2u) {
+        const uint hs = sg_id;
+        float m_tot = -1.0e30;
+        [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+            if (smem_l[s][hs] > 0.0) {
+                m_tot = max(m_tot, smem_m[s][hs]);
+            }
+        }
+        float l_tot = 0.0;
+        vec4 sum_oa = vec4(0.0);
+        vec4 sum_ob = vec4(0.0);
+        [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+            const float ls = smem_l[s][hs];
+            if (ls > 0.0) {
+                const float sc = exp(smem_m[s][hs] - m_tot);
+                l_tot  += ls * sc;
+                sum_oa += smem_o[s][hs][lane * 2u] * sc;
+                sum_ob += smem_o[s][hs][lane * 2u + 1u] * sc;
+            }
+        }
+
+        const uint qh = 2u * kvh + hs;
+        if (p.split_k > 1u) {
+            const uint base_sk = (qh * p.split_k + sp) * 130u;
+            const uint base_d  = base_sk + lane * 8u;
+            data_sk[base_d + 0u] = sum_oa.x;
+            data_sk[base_d + 1u] = sum_oa.y;
+            data_sk[base_d + 2u] = sum_oa.z;
+            data_sk[base_d + 3u] = sum_oa.w;
+            data_sk[base_d + 4u] = sum_ob.x;
+            data_sk[base_d + 5u] = sum_ob.y;
+            data_sk[base_d + 6u] = sum_ob.z;
+            data_sk[base_d + 7u] = sum_ob.w;
+            if (lane == 0u) {
+                data_sk[base_sk + 128u] = m_tot;
+                data_sk[base_sk + 129u] = l_tot;
+            }
+        } else {
+            const float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+            const vec4 out_a = sum_oa * inv_l;
+            const vec4 out_b = sum_ob * inv_l;
+            data_d[qh * 32u + lane * 2u]      = out_a;
+            data_d[qh * 32u + lane * 2u + 1u] = out_b;
+
+            if ((p.flags & 4u) != 0u) {
+                float amax = max(max(abs(out_a.x), abs(out_a.y)), max(abs(out_a.z), abs(out_a.w)));
+                amax = max(amax, max(max(abs(out_b.x), abs(out_b.y)), max(abs(out_b.z), abs(out_b.w))));
+                float sum_v = (out_a.x + out_a.y + out_a.z + out_a.w) +
+                              (out_b.x + out_b.y + out_b.z + out_b.w);
+
+                amax  = max(amax, subgroupShuffleXor(amax, 1u));
+                amax  = max(amax, subgroupShuffleXor(amax, 2u));
+                sum_v += subgroupShuffleXor(sum_v, 1u);
+                sum_v += subgroupShuffleXor(sum_v, 2u);
+
+                const float d = amax / 127.0;
+                const float dinv = (d != 0.0) ? (1.0 / d) : 0.0;
+                const ivec4 qa = ivec4(round(out_a * dinv));
+                const ivec4 qb = ivec4(round(out_b * dinv));
+
+                const uint blk = lane >> 2u;
+                const uint sub = lane & 3u;
+                const uint x4_u = qh * 36u;
+                data_q8[x4_u + 4u + blk * 8u + sub * 2u + 0u] =
+                    (uint(qa.x) & 0xffu) | ((uint(qa.y) & 0xffu) << 8u) |
+                    ((uint(qa.z) & 0xffu) << 16u) | ((uint(qa.w) & 0xffu) << 24u);
+                data_q8[x4_u + 4u + blk * 8u + sub * 2u + 1u] =
+                    (uint(qb.x) & 0xffu) | ((uint(qb.y) & 0xffu) << 8u) |
+                    ((uint(qb.z) & 0xffu) << 16u) | ((uint(qb.w) & 0xffu) << 24u);
+                if (sub == 0u) {
+                    data_q8[x4_u + blk] = packHalf2x16(vec2(d, sum_v * d));
+                }
+            }
+        }
+    }
+}

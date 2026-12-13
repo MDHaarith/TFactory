@@ -1,0 +1,117 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint m0;
+    uint m1;
+    uint m2;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint fusion_flags;
+    uint base_work_group_y;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+} p;
+
+layout(binding = 0) readonly buffer A  { uvec4 data_a[]; };
+layout(binding = 1) readonly buffer B  { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D0 { float data_d0[]; };
+layout(binding = 3) writeonly buffer D1 { float data_d1[]; };
+layout(binding = 4) writeonly buffer D2 { float data_d2[]; };
+
+shared float partial[8][2];
+
+void main() {
+    const uint sg_id   = gl_SubgroupID;
+    const uint nsg     = gl_WorkGroupSize.x >> 4u;
+    const uint npairs  = nsg >> 1u;
+    const uint pair_id = sg_id >> 1u;
+    const uint phase   = sg_id & 1u;
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint row0    = (gl_WorkGroupID.x * npairs + pair_id) * 2u;
+    const uint m01     = p.m0 + p.m1;
+    const uint m012    = m01 + p.m2;
+    if (row0 >= m012) return;
+
+    const uint n_groups = p.ncols >> 9u;
+    const uint row_u4   = n_groups * 34u;
+    const uint r0_u4    = row0 * row_u4;
+    const uint r1_u4    = r0_u4 + row_u4;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint g = phase; g < n_groups; g += 2u) {
+        const uint x4_u4 = (g * 4u + (lane >> 2u)) * 9u;
+        const uint sub   = lane & 3u;
+        const float d_b  = unpackHalf2x16(data_b[x4_u4][sub]).x;
+        const uvec4 xb0  = data_b[x4_u4 + 1u + 2u * sub];
+        const uvec4 xb1  = data_b[x4_u4 + 2u + 2u * sub];
+
+        const uint w0_u4 = r0_u4 + g * 34u;
+        const vec2 sc0_p = unpackHalf2x16(data_a[w0_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+        const float d_a0 = ((lane & 1u) == 0u) ? sc0_p.x : sc0_p.y;
+        const uvec4 w00  = data_a[w0_u4 + 2u + lane];
+        const uvec4 w01  = data_a[w0_u4 + 18u + lane];
+
+        int s0 = 0;
+        s0 += dotPacked4x8EXT(int(w00.x), int(xb0.x));
+        s0 += dotPacked4x8EXT(int(w00.y), int(xb0.y));
+        s0 += dotPacked4x8EXT(int(w00.z), int(xb0.z));
+        s0 += dotPacked4x8EXT(int(w00.w), int(xb0.w));
+        s0 += dotPacked4x8EXT(int(w01.x), int(xb1.x));
+        s0 += dotPacked4x8EXT(int(w01.y), int(xb1.y));
+        s0 += dotPacked4x8EXT(int(w01.z), int(xb1.z));
+        s0 += dotPacked4x8EXT(int(w01.w), int(xb1.w));
+        acc0 += (float(s0) * d_a0) * d_b;
+
+        const uint w1_u4 = r1_u4 + g * 34u;
+        const vec2 sc1_p = unpackHalf2x16(data_a[w1_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+        const float d_a1 = ((lane & 1u) == 0u) ? sc1_p.x : sc1_p.y;
+        const uvec4 w10  = data_a[w1_u4 + 2u + lane];
+        const uvec4 w11  = data_a[w1_u4 + 18u + lane];
+
+        int s1 = 0;
+        s1 += dotPacked4x8EXT(int(w10.x), int(xb0.x));
+        s1 += dotPacked4x8EXT(int(w10.y), int(xb0.y));
+        s1 += dotPacked4x8EXT(int(w10.z), int(xb0.z));
+        s1 += dotPacked4x8EXT(int(w10.w), int(xb0.w));
+        s1 += dotPacked4x8EXT(int(w11.x), int(xb1.x));
+        s1 += dotPacked4x8EXT(int(w11.y), int(xb1.y));
+        s1 += dotPacked4x8EXT(int(w11.z), int(xb1.z));
+        s1 += dotPacked4x8EXT(int(w11.w), int(xb1.w));
+        acc1 += (float(s1) * d_a1) * d_b;
+    }
+
+    const float sg0 = subgroupAdd(acc0);
+    const float sg1 = subgroupAdd(acc1);
+    if (lane == 0u) {
+        partial[pair_id * 2u + 0u][phase] = sg0;
+        partial[pair_id * 2u + 1u][phase] = sg1;
+    }
+    barrier();
+
+    if (phase == 0u && lane == 0u) {
+        const float tot0 = partial[pair_id * 2u + 0u][0] + partial[pair_id * 2u + 0u][1];
+        const float tot1 = partial[pair_id * 2u + 1u][0] + partial[pair_id * 2u + 1u][1];
+        if (row0 < p.m0) {
+            data_d0[row0] = tot0;
+            data_d0[row0 + 1u] = tot1;
+        } else if (row0 < m01) {
+            data_d1[row0 - p.m0] = tot0;
+            data_d1[row0 + 1u - p.m0] = tot1;
+        } else {
+            data_d2[row0 - m01] = tot0;
+            data_d2[row0 + 1u - m01] = tot1;
+        }
+    }
+}

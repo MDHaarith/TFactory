@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint kv;
+    uint split_k;
+    uint flags;
+    float scale;
+    uint q_head_vec4;
+    uint k_row_u32;
+    uint k_head_u32;
+    uint v_row_u32;
+    uint v_head_u32;
+    uint n_kv_heads;
+} p;
+
+layout(binding = 0) readonly buffer SK  { float data_sk[]; };
+layout(binding = 1) writeonly buffer D  { vec4 data_d[]; };
+layout(binding = 2) writeonly buffer Q8 { uint data_q8[]; };
+
+void main() {
+    const uint qh   = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const bool valid = lane < p.split_k;
+    const uint my_base = (qh * p.split_k + lane) * 130u;
+    const float my_m = valid ? data_sk[my_base + 128u] : -1.0e30;
+    const float my_l = valid ? data_sk[my_base + 129u] : 0.0;
+
+    const float m_tot = subgroupMax(my_l > 0.0 ? my_m : -1.0e30);
+    const float my_sc = (my_l > 0.0) ? exp(my_m - m_tot) : 0.0;
+    const float l_tot = subgroupAdd(my_l * my_sc);
+
+    vec4 sum_oa = vec4(0.0);
+    vec4 sum_ob = vec4(0.0);
+    for (uint sp = 0u; sp < p.split_k; ++sp) {
+        const float w_sp = subgroupShuffle(my_sc, sp);
+        if (w_sp > 0.0) {
+            const uint base_d = (qh * p.split_k + sp) * 130u + lane * 8u;
+            const vec4 oa = vec4(data_sk[base_d + 0u], data_sk[base_d + 1u], data_sk[base_d + 2u], data_sk[base_d + 3u]);
+            const vec4 ob = vec4(data_sk[base_d + 4u], data_sk[base_d + 5u], data_sk[base_d + 6u], data_sk[base_d + 7u]);
+            sum_oa += oa * w_sp;
+            sum_ob += ob * w_sp;
+        }
+    }
+
+    const float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+    const vec4 out_a = sum_oa * inv_l;
+    const vec4 out_b = sum_ob * inv_l;
+    data_d[qh * 32u + lane * 2u]      = out_a;
+    data_d[qh * 32u + lane * 2u + 1u] = out_b;
+
+    if ((p.flags & 4u) != 0u) {
+        float amax = max(max(abs(out_a.x), abs(out_a.y)), max(abs(out_a.z), abs(out_a.w)));
+        amax = max(amax, max(max(abs(out_b.x), abs(out_b.y)), max(abs(out_b.z), abs(out_b.w))));
+        float sum_v = (out_a.x + out_a.y + out_a.z + out_a.w) +
+                      (out_b.x + out_b.y + out_b.z + out_b.w);
+
+        amax  = max(amax, subgroupShuffleXor(amax, 1u));
+        amax  = max(amax, subgroupShuffleXor(amax, 2u));
+        sum_v += subgroupShuffleXor(sum_v, 1u);
+        sum_v += subgroupShuffleXor(sum_v, 2u);
+
+        const float d = amax / 127.0;
+        const float dinv = (d != 0.0) ? (1.0 / d) : 0.0;
+        const ivec4 qa = ivec4(round(out_a * dinv));
+        const ivec4 qb = ivec4(round(out_b * dinv));
+
+        const uint blk = lane >> 2u;
+        const uint sub = lane & 3u;
+        const uint x4_u = qh * 36u;
+        data_q8[x4_u + 4u + blk * 8u + sub * 2u + 0u] =
+            (uint(qa.x) & 0xffu) | ((uint(qa.y) & 0xffu) << 8u) |
+            ((uint(qa.z) & 0xffu) << 16u) | ((uint(qa.w) & 0xffu) << 24u);
+        data_q8[x4_u + 4u + blk * 8u + sub * 2u + 1u] =
+            (uint(qb.x) & 0xffu) | ((uint(qb.y) & 0xffu) << 8u) |
+            ((uint(qb.z) & 0xffu) << 16u) | ((uint(qb.w) & 0xffu) << 24u);
+        if (sub == 0u) {
+            data_q8[x4_u + blk] = packHalf2x16(vec2(d, sum_v * d));
+        }
+    }
+}
