@@ -1,0 +1,59 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// Fuses CONCAT(conv_states[3, nr], qkv_mixed^T[n_t, nr]) + CPY(tail -> cell) + SSM_CONV(nc=4) + SILU.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint nr;
+    uint n_t;
+    uint conv_off;
+    uint qkv_off;
+    uint w_off;
+    uint cell_off;
+    uint dst_off;
+    uint qkv_nb0_f;
+    uint qkv_nb1_f;
+    uint dst_nb1_f;
+} p;
+
+layout(binding = 0) readonly  buffer ConvIn  { float data_conv[]; };
+layout(binding = 1) readonly  buffer QkvIn   { float data_qkv[]; };
+layout(binding = 2) readonly  buffer ConvW   { float data_w[]; };
+layout(binding = 3) writeonly buffer CellOut { float data_cell[]; };
+layout(binding = 4) writeonly buffer DstOut  { float data_dst[]; };
+
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    if (ch >= p.nr) return;
+
+    const uint c_base = p.conv_off + ch * 3u;
+    float s0 = data_conv[c_base + 0u];
+    float s1 = data_conv[c_base + 1u];
+    float s2 = data_conv[c_base + 2u];
+
+    const uint w_base = p.w_off + ch * 4u;
+    const float w0 = data_w[w_base + 0u];
+    const float w1 = data_w[w_base + 1u];
+    const float w2 = data_w[w_base + 2u];
+    const float w3 = data_w[w_base + 3u];
+
+    float hist[7]; // max 3 + n_t (n_t <= 4)
+    hist[0] = s0;
+    hist[1] = s1;
+    hist[2] = s2;
+
+    for (uint t = 0u; t < p.n_t; ++t) {
+        const float x = data_qkv[p.qkv_off + t * p.qkv_nb0_f + ch * p.qkv_nb1_f];
+        hist[3u + t] = x;
+
+        const float sum = hist[t + 0u] * w0 + hist[t + 1u] * w1 + hist[t + 2u] * w2 + hist[t + 3u] * w3;
+        const float outv = sum / (1.0 + exp(-sum));
+        data_dst[p.dst_off + t * p.dst_nb1_f + ch] = outv;
+    }
+
+    const uint out_c = p.cell_off + ch * 3u;
+    data_cell[out_c + 0u] = hist[p.n_t + 0u];
+    data_cell[out_c + 1u] = hist[p.n_t + 1u];
+    data_cell[out_c + 2u] = hist[p.n_t + 2u];
+}

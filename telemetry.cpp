@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -34,15 +35,19 @@ std::string word(const fs::path& path) {
 }
 
 struct Sensors {
-    fs::path package, fan, gpu;
+    fs::path package, fan, gpu, hpFanMode, pl1;
     std::vector<fs::path> cores, drm;
     const fs::path cpu = "/sys/devices/system/cpu/cpu0";
 
     Sensors() {
         std::error_code ec;
+        const fs::path mmio = "/sys/class/powercap/intel-rapl-mmio:0";
+        if (word(mmio/"name") == "package-0" && word(mmio/"constraint_0_name") == "long_term")
+            pl1 = mmio/"constraint_0_power_limit_uw";
         for (const auto& entry : fs::directory_iterator("/sys/class/hwmon", ec)) {
             auto dir = entry.path();
             auto name = word(dir/"name");
+            if (name == "hp") hpFanMode = dir/"pwm1_enable";
             if (name == "hp" || (name == "hp_ec_fan" && fan.empty())) fan = dir/"fan1_input";
             if (name != "coretemp") continue;
             for (const auto& file : fs::directory_iterator(dir, ec)) {
@@ -78,6 +83,8 @@ struct Sensors {
         for (const auto& path : cores) hottest = std::fmax(hottest, number(path)/1000);
         add("hottest_core_C", hottest);
         add("fan_rpm", number(fan));
+        if (!hpFanMode.empty()) add("hp_pwm1_enable", number(hpFanMode));
+        if (!pl1.empty()) add("mmio_pl1_W", number(pl1)/1e6);
         add("cpu0_MHz", number(cpu/"cpufreq/scaling_cur_freq")/1000);
         add("package_events", number(cpu/"thermal_throttle/package_throttle_count"));
         add("package_throttle_ms", number(cpu/"thermal_throttle/package_throttle_total_time_ms"));
@@ -247,6 +254,10 @@ void Telemetry::report(const std::string& model, const std::string& device, bool
                    {"time_to_first_token_s",outputTokens ? setupSeconds + prefill : missing},
                    {"prefill_s",prefill}, {"decode_s",decode}, {"first_decode_s",firstStep},
                    {"sample_interval_ms",100}, {"thermwatch_scope","system-wide, complete windows only"}};
+    if (const char* prefix = std::getenv("TF_XE_VOCAB_PREFIX")) {
+        report["approximate_vocab_prefix"] = std::atoi(prefix);
+        report["approximate_vocab_tail"] = 512;
+    }
     std::cerr << "Setup " << fmt(setupSeconds,3) << " s | time to first token "
               << fmt(report["time_to_first_token_s"].get<double>(),3) << " s\n";
     for (const char* name : {"prefill","decode"}) {
@@ -288,7 +299,7 @@ void Telemetry::report(const std::string& model, const std::string& device, bool
             std::cerr << "Steady token gap median/p95/max " << fmt(summary["gap_p50_ms"]) << "/"
                       << fmt(summary["gap_p95_ms"]) << "/" << fmt(gaps.back()) << " ms\n";
         }
-        for (auto field : {"package_C","hottest_core_C","gpu_MHz","cpu0_MHz","fan_rpm",
+        for (auto field : {"package_C","hottest_core_C","gpu_MHz","cpu0_MHz","fan_rpm","mmio_pl1_W",
                            "gpu_resident_MiB","rss_MiB","available_GiB"}) {
             auto values = stats(rows,field);
             summary[field] = {{"mean",values.mean()}, {"peak",values.peak}};

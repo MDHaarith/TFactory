@@ -206,3 +206,98 @@ All CPU+GPU split configurations were benchmarked empirically against `100%` GPU
 
 - **`ctest`:** **5/5 passed (`16.23 s` total)** — `xe_q8_decode` (`3.62 s`), `xe_logits` (`3.64 s`), `xe_independent_prompts` (`2.27 s`), `xe_qwen35_logits` (`4.42 s`, cosine `0.999744` / `0.999594`, CPU top `11751` / `248046`), `xe_qwen35_batch` (`2.27 s`).
 - **`tfactory serve --model ~/models/Qwen3.5-0.8B-Q8_0.gguf --port 18091`:** Verified `build/xe/libggml-vulkan.so.1` loaded, `n_slots = 1, n_ctx_slot = 10240, kv_unified = 'true'`, valid `/v1/chat/completions` (`"Paris"`), clean teardown.
+
+## Qwen3.5 recurrent Vulkan fusion on Iris Xe, 2026-12-13
+
+Qwen3.5-0.8B-Q8_0, one sequence, 10,240 allocated context, 32,768 maximum, F16 K and V. Compared the previous TFactory Vulkan library with the updated build in A/B/B/A order. Each process loaded the same 106-token game-engine guide prompt and generated 128 tokens. Timing includes the first decode. Each backend reproduced its own output, but wording diverged between builds.
+
+| Build | Prompt tok/s | Decode tok/s | Package peak °C | Package throttle events/s |
+| --- | ---: | ---: | ---: | ---: |
+| Previous A | 235.53 | 29.35 | 96 | 55.0 |
+| Updated A | 244.17 | 31.90 | 96 | 51.2 |
+| Updated B | 223.71 | 32.34 | 96 | 52.7 |
+| Previous B | 247.69 | 29.23 | 96 | 62.1 |
+
+The updated build averaged 32.12 tok/s versus 29.29 (+9.7%). Prefill averaged 233.94 versus 241.61 tok/s. Two runs each under variable thermal conditions cannot establish a prefill improvement. The comparison includes all shader changes. Set `TF_NO_RECURRENT_FUSION=1` to isolate the new recurrent fusions.
+
+After tightening the attention view guard, Vulkan profiling still showed 18 XE_GDN_STATE and 18 XE_CONV_SILU dispatches per decode step. Direct writes remove a 1 MiB state copy per recurrent layer, or 18 MiB of copy payload per step. This is a logical copy size, not a measured DRAM traffic reduction.
+
+A 512-token run of the final build reached 28.30 decode tok/s and 247.74 prompt tok/s. During decode the package averaged 91.1 °C and peaked at 96 °C, with 920 throttle events (50.9/s, 1,536 ms total). Average GPU clock was 846 MHz. Eight complete Thermwatch intervals averaged 26.94 GB/s reads, 1.02 GB/s writes and 18.7 W package power. Median, p95 and maximum steady token gaps were 30.0, 48.3 and 338.5 ms.
+
+All six CTest cases passed. The 16-token recurrence test reached 0.999849 final CPU/Xe logit cosine. The temporary single-slot chat server returned Paris then Tokyo and reused 20 prompt tokens on the follow-up.
+
+## Iris Xe fence waits and maximum fan, 2026-12-13
+
+The optimized Intel UMA path blocks on the final Vulkan fence and skips the extra near-completion submission. Set `TF_XE_SPIN_WAIT=1` to restore the previous wait behavior. Optimized chat and serve default to zero worker polling unless polling flags are supplied. Telemetry records HP fan mode and the MMIO long-term package power limit where available. The application never writes these controls. The fan was set separately through HP WMI for this session.
+
+Two runs of the same 106-token prompt generated identical 512-token output with F16 KV and 10,240 allocated context. Both recorded maximum mode, 4,352 RPM and a 13.5 W MMIO long-term setting throughout decode. The spin run came first, followed by 25 seconds idle and the blocking run.
+
+| Wait | Prompt tok/s | Decode tok/s | CPU % | Mean/peak °C | Events/s | Throttled ms | p95 gap ms | RAM GB/s | Package W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Spin | 254.07 | 31.34 | 63.05 | 93.08 / 97 | 61.69 | 2023 | 40.02 | 30.03 | 19.06 |
+| Blocking | 246.65 | 31.57 | 21.51 | 93.45 / 96 | 66.97 | 1492 | 33.67 | 30.14 | 18.99 |
+
+The paired run showed shorter total throttle duration and more frequent events. It does not establish lower mean temperatures or a sustained speed gain. A separate blocking run under power limiting reached 23.48 tok/s and 35.47 events/s. An experimental adaptive pause reached 22.62 tok/s and 3,980 ms throttled, so it was removed. All six tests and a two-turn HTTP chat with 20 cached tokens passed.
+
+## Optional vocabulary restriction on Qwen3.5-0.8B Q8_0
+
+`--fast-vocab N` is approximate. It retains IDs [0, N) and [247808, 248320), including the end-of-turn ID 248046. The optimized single-vector projection masks all omitted logits with negative infinity. Full-vocabulary input embeddings, Q8_0 weights and context capacity are unchanged. Multi-vector projections can still use the full vocabulary. The default remains full vocabulary. Rare terms, identifiers and multilingual text may degrade. Output differed from the full-vocabulary run.
+
+Tested with the same 106-token game engine guide prompt, 512 output tokens, one sequence, F16 KV, 10,240 allocated context, 32,768 maximum. All rates are decode only.
+
+| Mode | Prompt tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Previous full CLI | 246.65 | 31.57 |
+| CLI, prefix 32768 | 246.16 | 43.98 |
+| CLI, prefix 65536 under power limiting | 247.35 | 23.02 |
+| HTTP, prefix 32768, request temperature 0, default sampler chain | 398.56 | 35.58 |
+| HTTP, prefix 32768, temperature sampler only, temperature 0 | 394.64 | 40.69 |
+| HTTP repeat with same settings | 389.28 | 40.90 |
+
+The two temperature-only server runs returned byte-identical text. The CLI 32768 run averaged 92.7 °C, peaked at 96 °C and reported 71.6 package throttle events/s. Fan mode remained maximum while the tachometer reported 3840 RPM. Thermal conditions vary and these are individual runs. All seven tests passed, including retained-logit CPU comparisons, masked-logit checks and end-of-turn selection.
+
+Run the measured HTTP configuration with:
+
+```sh
+tfactory serve --model ~/models/Qwen3.5-0.8B-Q8_0.gguf --fast-vocab 32768 --temp 0 --samplers temperature
+```
+
+Use `chat` in place of `serve` for terminal chat. Omit `--fast-vocab 32768` to restore all output IDs.
+
+## Full-vocabulary verification with the built-in Qwen3.5 MTP layer
+
+Use `tfactory chat --model ~/models/Qwen3.5-0.8B-Q8_0.gguf --draft-vocab 16384 --temp 0 --samplers temperature` or replace `chat` with `serve`. This requires a Qwen3.5 file with the additional MTP block. The installed GGUF has that block. This option selects draft-mtp and defaults to two proposals, configurable with `--spec-draft-n-max`. It cannot be combined with `--fast-vocab`. The default invocation stays unchanged.
+
+Only the MTP projection takes the prefix and final 512 IDs. Vulkan tracing confirmed masked drafts, a full 248,320-row verification projection and an unrestricted single-token fallback. Two to four contiguous columns use specialized packed Q8_0 kernels for matrix projections, QKV and SwiGLU, sharing weight reads within one response. Set `TF_XE_NO_VERIFY_KERNELS=1` to disable the multi-column specialization for comparison. The target can select any token. Different floating-point reductions and sampling paths can still produce different text.
+
+All eight tests passed. The new test compared each position in consecutive groups of 2, 3, 4 and 1 tokens to CPU logits. All ten top IDs matched and minimum cosine was 0.999271.
+
+Single HTTP prompt, temperature 0, one slot, 106 prompt tokens. F16 KV unless indicated. Measurements use the server's generated-token rate. GPU clocks are sampled estimates and varied with power limits. Each row is one run, so small differences are inconclusive.
+
+| Configuration | Generated | Decode tok/s | Prompt tok/s | Draft accepted | Mean GPU MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32768 draft prefix, one proposal | 128 | 38.67 | 256.3 | 53/74 | 1071 |
+| 32768 draft prefix, two proposals | 128 | 40.19 | 264.3 | 65/122 | 1094 |
+| 32768 draft prefix, three proposals | 128 | 38.06 | 259.2 | 71/168 | 953 |
+| Full draft, two proposals | 128 | 33.66 | 264.0 | 68/116 | 1005 |
+| N-gram lookup | 128 | 32.26 | 327.1 | — | 978 |
+| GPU sampling | 128 | 23.97 | 307.0 | — | 739 |
+| GPU sampling, restricted 32768 target | 128 | 31.89 | 280.6 | — | 630 |
+| Restricted 16384 target | 128 | 34.47 | 333.8 | — | 721 |
+| 16384 draft, Q8 KV | 128 | 40.50 | 27.9 | 66/119 | 1009 |
+| 16384 draft, minimum probability 0.3 | 192 | 29.75 | 256.6 | 97/159 | 558 |
+| 8192 draft | 192 | 36.39 | 254.1 | 91/199 | 800 |
+| 4096 draft | 192 | 17.68 | 224.5 | 89/203 | 348 |
+| 16384 draft | 512 | 34.78 | 252.1 | 258/506 | 826 |
+| 32768 draft | 512 | 24.21 | 264.3 | 266/490 | 550 |
+| Restricted 16384 target | 512 | 30.79 | 353.2 | — | 569 |
+
+Coding HTTP prompt (59 tokens, single HTML Three.js task, temperature 0, one slot, F16 KV, fan at 4,352 RPM, 13.5 W MMIO long-term setting):
+
+| Configuration | Generated | Decode tok/s | Prompt tok/s | Draft accepted | Mean GPU MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full target baseline | 512 | 31.88 | 232.34 | — | 1001 |
+| 16384 draft, two proposals | 512 | 47.35 | 178.78 | 307/406 | 955 |
+| 16384 draft, three proposals | 512 | 50.15 | 179.22 | 343/501 | 917 |
+| 16384 draft, two proposals | 1024 | 40.46 | 178.45 | 601/843 | 833 |
+| 16384 draft, three proposals | 1024 | 38.89 | 167.50 | 687/1002 | 697 |

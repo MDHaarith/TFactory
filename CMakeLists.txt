@@ -47,6 +47,20 @@ if(EXISTS "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf")
     set_tests_properties(xe_qwen35_logits PROPERTIES
         PASS_REGULAR_EXPRESSION "ParisLogit cosine .*CPU top 11751 \\| Xe top 11751.*Logit cosine .*CPU top 248046 \\| Xe top 248046"
         FAIL_REGULAR_EXPRESSION "Logit check failed;tfactory:")
+    add_test(NAME xe_qwen35_recurrence COMMAND tfactory --model "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf" --check --tokens 16
+        "Explain why rainbows appear in the sky in three sentences.")
+    set_tests_properties(xe_qwen35_recurrence PROPERTIES
+        PASS_REGULAR_EXPRESSION "Logit cosine .*Logit cosine .*Logit cosine .*first decode"
+        FAIL_REGULAR_EXPRESSION "Logit check failed;tfactory:")
+    add_test(NAME xe_qwen35_fast_vocab COMMAND tfactory --model "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf"
+        --check --fast-vocab 32768 --tokens 8 "What is the capital of France? Answer in one word.")
+    set_tests_properties(xe_qwen35_fast_vocab PROPERTIES
+        PASS_REGULAR_EXPRESSION "ParisRetained logits only .*CPU top 11751 .*Xe top 11751.*Retained logits only .*CPU top 248046 .*Xe top 248046"
+        FAIL_REGULAR_EXPRESSION "Logit check failed;tfactory:")
+    add_test(NAME xe_qwen35_verify_columns COMMAND tfactory --model "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf"
+        --check "Explain how a solar eclipse works.")
+    set_tests_properties(xe_qwen35_verify_columns PROPERTIES ENVIRONMENT "TF_CHECK_COLUMNS=1"
+        PASS_REGULAR_EXPRESSION "Verified all 10 output positions" FAIL_REGULAR_EXPRESSION "tfactory:")
     add_test(NAME xe_qwen35_batch COMMAND tfactory --model "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf" --tokens 12
         "What is the capital of France? Answer in one word."
         "What is the capital of Japan? Answer in one word.")

@@ -13,7 +13,9 @@ function(xe_edit anchor replacement)
 endfunction()
 
 xe_edit([=[#include "ggml-vulkan-common.h"]=] [=[#include "xe_decode.hpp"
-#include <unordered_set>]=])
+#include <unordered_set>
+// Unused integer slots in the pinned MMVQ table hold the 2-4 column pipelines.
+static constexpr ggml_type xe_slots[] = {GGML_TYPE_Q8_0, GGML_TYPE_I8, GGML_TYPE_I16, GGML_TYPE_I32};]=])
 xe_edit("ctx = new ggml_backend_vk_context;" "ctx = new XeContext;")
 xe_edit([=[    ggml_vk_cleanup(ctx);
 
@@ -47,13 +49,35 @@ xe_edit([=[                    const uint32_t rows = use_four_rows]=] [=[       
                             sizeof(vk_xe_fa_decode_pc), {1, 1, 1}, {}, 1, true, true, 16);
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][0],
                             "xe_gdn_norm_q8", xe_gdn_norm_q8_shader_size, xe_gdn_norm_q8_shader, "main", 5,
-                            20, {1, 1, 1}, {}, 1, true, true, 16);
+                            24, {1, 1, 1}, {}, 1, true, true, 16);
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][1],
                             "xe_sigmoid_mul_q8", xe_sigmoid_mul_q8_shader_size, xe_sigmoid_mul_q8_shader, "main", 4,
                             16, {1, 1, 1}, {}, 1, true, true, 16);
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][2],
                             "xe_ssm_gate", xe_ssm_gate_shader_size, xe_ssm_gate_shader, "main", 6,
-                            28, {1, 1, 1}, {}, 1, true, true, 16);
+                            36, {1, 1, 1}, {}, 1, true, true, 16);
+                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][3],
+                            "xe_gdn", xe_gdn_shader_size, xe_gdn_shader, "main", 8,
+                            112, {1, 1, 1}, {}, 1, true, true, 16);
+                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][4],
+                            "xe_gdn_conv_silu", xe_gdn_conv_silu_shader_size, xe_gdn_conv_silu_shader, "main", 5,
+                            40, {128, 1, 1}, {}, 1, true, true, 16);
+                        for (uint32_t n = 2; n <= 4; ++n) {
+                            auto & slots = device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][xe_slots[n-1]];
+                            const auto suffix = std::to_string(n);
+                            ggml_vk_create_pipeline(device, slots[0], ("xe_q8_verify_" + suffix).c_str(),
+                                xe_shader_size, xe_shader, "main", mul_mat_vec_num_bindings,
+                                sizeof(vk_mat_vec_push_constants), {2,1,1}, {128,0,n}, 1,true,true,16);
+                            ggml_vk_create_pipeline(device, slots[1], ("xe_swiglu_verify_" + suffix).c_str(),
+                                xe_swiglu_shader_size, xe_swiglu_shader, "main", mul_mat_vec_num_bindings,
+                                sizeof(vk_mat_vec_push_constants), {32,1,1}, {n}, 1,true,true,16);
+                            ggml_vk_create_pipeline(device, slots[2], ("xe_head_verify_" + suffix).c_str(),
+                                xe_shader_size, xe_shader, "main", mul_mat_vec_num_bindings,
+                                sizeof(vk_mat_vec_push_constants), {8,1,1}, {128,1,n}, 1,true,true,16);
+                            ggml_vk_create_pipeline(device, slots[3], ("xe_qkv_verify_" + suffix).c_str(),
+                                xe_qkv_shader_size, xe_qkv_shader, "main", mul_mat_vec_num_bindings,
+                                sizeof(vk_mat_vec_push_constants), {8,1,1}, {128,n}, 1,true,true,16);
+                        }
                         continue;
                     }
                     if (i >= 1 && i <= 7 && shader.type == GGML_TYPE_Q8_0 && w == DMMV_WG_SIZE_LARGE && xe_supported(device)) {
@@ -62,7 +86,7 @@ xe_edit([=[                    const uint32_t rows = use_four_rows]=] [=[       
                     const uint32_t rows = use_four_rows]=])
 xe_edit([=[    // Check for mmq first
     vk_pipeline dmmv = quantize_y ? ggml_vk_get_dequantize_mul_mat_vec(]=]
-[=[    const bool fast_q8 = !swap_inputs && !batch_n && !x_non_contig && !y_non_contig &&
+[=[    const bool fast_q8 = !swap_inputs && !x_non_contig && !y_non_contig &&
                          xe_decode_matrix(ctx, src0, src1);
     if (fast_q8) quantize_y = true;
     vk_pipeline dmmv = quantize_y ? ggml_vk_get_dequantize_mul_mat_vec(]=])
@@ -79,7 +103,7 @@ xe_edit([=[    vk_pipeline to_q8_1 = nullptr;
         if (xe_glu) xe_idx = 1;
         else if (xe_qkv) xe_idx = 3;
         else if (ne01 >= 8192) xe_idx = 2;
-        dmmv = ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][GGML_TYPE_Q8_0][xe_idx];
+        dmmv = ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][xe_slots[ne11 - 1]][xe_idx];
     }
     vk_pipeline to_q8_1 = nullptr;
 
@@ -320,6 +344,34 @@ xe_edit([=[    ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * 
 [=[    uint32_t pc_stride_a = (uint32_t)ne10;
     uint32_t pc_stride_b = (uint32_t)ne10;
     uint32_t pc_stride_d = (uint32_t)ne01;
+    // Score a prefix plus the special-token tail only when explicitly requested.
+    // One extra workgroup masks 128 skipped logits without reading their weights.
+    if (fast_q8 && !batch_n && ne01 == 248320 && ne00 == 1024 && !xe_glu && !xe_qkv &&
+        ne12 == 1 && ne13 == 1 && fusion_flags == 0) {
+        auto read_prefix = [](const char *key) -> uint32_t {
+            const char *value = std::getenv(key);
+            if (!value) return 0;
+            char *end = nullptr;
+            const auto n = std::strtoul(value, &end, 10);
+            return !*end && n >= 4096 && n <= 245760 && n % 128 == 0 ? uint32_t(n) : 0;
+        };
+        static const uint32_t all_prefix = read_prefix("TF_XE_VOCAB_PREFIX");
+        static const uint32_t draft_prefix = read_prefix("TF_XE_DRAFT_PREFIX");
+        // The target never receives the draft restriction, even during one-token fallback.
+        const bool draft = std::strncmp(src1->name, "mtp_shared_head_norm", 20) == 0;
+        const uint32_t prefix = draft ? draft_prefix : all_prefix;
+        if (draft && prefix && std::getenv("TF_XE_TRACE")) {
+            GGML_LOG_INFO("Xe MTP shortlist: %u + 512 rows\n", prefix);
+        }
+        if (prefix) {
+            constexpr uint32_t tail_start = 247808;
+            pc_stride_a = prefix;
+            pc_stride_b = tail_start;
+            fusion_flags |= 0x200u;
+            groups_x = prefix + (uint32_t(ne01) - tail_start) + (tail_start - prefix) / 16;
+            groups_z = 1;
+        }
+    }
     if (xe_qkv) {
         pc_stride_a = (uint32_t)cgraph->nodes[node_idx]->src[0]->ne[1];
         pc_stride_b = (uint32_t)cgraph->nodes[node_idx + 1]->src[0]->ne[1];
@@ -358,7 +410,10 @@ xe_edit([=[    ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * 
         ctx->prealloc_y_need_sync = true;
     }]=])
 xe_edit([=[            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {]=]
-[=[            } else if (xe_can_fuse_qkv(ctx, cgraph, i)) {
+[=[            } else if (xe_match_recurrent(ctx, cgraph, i)) {
+                fusion_string = cgraph->nodes[i]->op == GGML_OP_CONCAT ? "XE_CONV_SILU" : "XE_GDN_STATE";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (xe_can_fuse_qkv(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 2;
                 ctx->fused_ops_write_mask |= (1 << 0) | (1 << 1) | (1 << 2);
                 fusion_string = "XE_Q8_QKV";
@@ -609,11 +664,11 @@ xe_edit([=[    case GGML_OP_ADD:
                 sub_f32(a,     b3, o3);
                 sub_f32(sig,   b4, o4);
                 sub_f32(mul,   b5, o5);
-                struct { uint32_t count, o0, o1, o2, o3, o4, o5; } pc = {
-                    (uint32_t)ggml_nelements(mul), o0, o1, o2, o3, o4, o5
+                struct { uint32_t count, o0, o1, o2, o3, o4, o5, s0, s2; } pc = {
+                    16, o0, o1, o2, o3, o4, o5, uint32_t(alpha->nb[1]/4), uint32_t(beta->nb[2]/4)
                 };
                 ggml_pipeline_request_descriptor_sets(ctx, xe_p, 1);
-                ggml_vk_dispatch_pipeline(ctx, compute_ctx, xe_p, { b0, b1, b2, b3, b4, b5 }, pc, { 1, 1, 1 });
+                ggml_vk_dispatch_pipeline(ctx, compute_ctx, xe_p, { b0, b1, b2, b3, b4, b5 }, pc, { 1, uint32_t(alpha->ne[1]), 1 });
                 break;
             }
         }
@@ -745,13 +800,13 @@ xe_edit([=[    const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_
             vk_subbuffer d_D  = ggml_vk_tensor_subbuffer(ctx, xe.gdn_norm_dst);
             vk_subbuffer d_Q8 = xe_act_acquire(ctx, xe.gdn_norm_dst, src0);
             const uint32_t z_off = uint32_t((d_Z.size - ggml_nbytes(xe.gdn_norm_z)) >> 4);
-            struct { uint32_t n_heads; float eps; uint32_t emit_q8; uint32_t apply_silu; uint32_t z_off; } xe_pc = {
-                (uint32_t)src0->ne[1], op_params[0], d_Q8.buffer ? 1u : 0u, xe.gdn_apply_silu ? 1u : 0u, z_off
+            struct { uint32_t n_heads; float eps; uint32_t emit_q8; uint32_t apply_silu; uint32_t z_off, z_tok_v4; } xe_pc = {
+                uint32_t(src0->ne[1]*src0->ne[2]), op_params[0], d_Q8.buffer ? 1u : 0u, xe.gdn_apply_silu ? 1u : 0u, z_off, uint32_t(xe.gdn_norm_z->nb[2]/16)
             };
             ggml_pipeline_request_descriptor_sets(ctx, xe_p, 1);
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_p,
                 { d_X, d_W, d_Z, d_D, d_Q8.buffer ? d_Q8 : d_D }, xe_pc,
-                { ((uint32_t)src0->ne[1] + 7u) / 8u, 1, 1 });
+                { (xe_pc.n_heads + 7u) / 8u, 1, 1 });
             ggml_vk_rms_norm_finish(ctx, src0);
             return;
         }
@@ -760,7 +815,7 @@ xe_edit([=[    const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_
     if (xe_supported(ctx->device) && ctx->fused_rms_norm_mode == RMS_NORM_MUL &&
         !ctx->do_add_rms_partials &&
         src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src0->ne[0] == 1024 && ggml_is_vector(src0) && ggml_nelements(src1) == 1024 &&
+        src0->ne[0] == 1024 && ggml_is_matrix(src0) && src0->ne[1] <= 4 && ggml_nelements(src1) == 1024 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         vk_pipeline xe_p = ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][GGML_TYPE_Q8_0][4];
         if (xe_p) {
@@ -773,7 +828,7 @@ xe_edit([=[    const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_
             };
             ggml_pipeline_request_descriptor_sets(ctx, xe_p, 1);
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_p,
-                { d_A, d_B, d_D, d_Q8.buffer ? d_Q8 : d_D }, xe_pc, { 1, 1, 1 });
+                { d_A, d_B, d_D, d_Q8.buffer ? d_Q8 : d_D }, xe_pc, { 1, uint32_t(src0->ne[1]), 1 });
             ggml_vk_rms_norm_finish(ctx, src0);
             return;
         }
@@ -929,3 +984,42 @@ xe_edit([=[        uint32_t head_stride_k = uint32_t((compact_kv ? nbk2_eff : nb
         uint32_t batch_stride_k = uint32_t((compact_kv || deq_f16 ? nbk3_eff : nbk3) / (deq_f16 ? sizeof(ggml_fp16_t) : ggml_type_size(k->type)));
         uint32_t batch_stride_v = uint32_t((compact_kv || deq_f16 ? nbv3_eff : nbv3) / (deq_f16 ? sizeof(ggml_fp16_t) : ggml_type_size(v->type)));]=])
 
+
+xe_edit([=[                        if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {]=]
+[=[                        // Each workgroup owns its state column (or convolution channel).
+                        const auto * copy = static_cast<XeContext*>(ctx)->recurrent_copy;
+                        const bool own_state = copy && dst == copy &&
+                            (src == copy->src[1] || src == cgraph->nodes[i]->src[cgraph->nodes[i]->op == GGML_OP_CONCAT ? 0 : 5]);
+                        if (ggml_vk_tensors_overlap(src, dst, own_state || op_srcs_fused_elementwise[k])) {]=])
+xe_edit([=[        ggml_vk_concat(ctx, compute_ctx, src0, src1, node);]=]
+[=[        if (static_cast<XeContext*>(ctx)->recurrent_copy) {
+            xe_dispatch_recurrent(ctx, compute_ctx, node, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+        } else {
+            ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+        }]=])
+xe_edit([=[        ggml_vk_gated_delta_net(ctx, compute_ctx, node);]=]
+[=[        if (static_cast<XeContext*>(ctx)->recurrent_copy) {
+            xe_dispatch_recurrent(ctx, compute_ctx, node, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+        } else {
+            ggml_vk_gated_delta_net(ctx, compute_ctx, node);
+        }]=])
+
+# On shared-power Intel GPUs the last part of the graph includes the large
+# vocabulary projection. Block on the final fence instead of spinning a CPU
+# core while the GPU streams those weights. Preserve upstream behavior for A/B.
+xe_edit([=[void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {]=]
+[=[static bool xe_blocking_wait(const vk_device & device) {
+    static const bool spin = std::getenv("TF_XE_SPIN_WAIT") != nullptr;
+    return !spin && xe_supported(device);
+}
+
+void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {]=])
+xe_edit([=[    // Spin (w/pause) waiting for the graph to finish executing.]=]
+[=[    if (xe_blocking_wait(ctx->device)) {
+        VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "Xe graph completion", ctx->device);
+        ctx->device->device.resetFences({ ctx->fence });
+        return;
+    }
+    // Spin (w/pause) waiting for the graph to finish executing.]=])
+xe_edit([=[        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;]=]
+[=[        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5 && !xe_blocking_wait(ctx->device);]=])

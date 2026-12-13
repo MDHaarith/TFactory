@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <string_view>
 #include <unistd.h>
 
@@ -19,12 +20,37 @@ constexpr int maxContext = 32768;
 static_assert(minContext % 256 == 0 && minContext <= maxContext);
 using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
 
+constexpr int tailStart = 247808;
+
+int parsePrefix(std::string_view value) {
+    int n = 0;
+    const char* end = value.data() + value.size();
+    auto result = std::from_chars(value.data(), end, n);
+    if (result.ec != std::errc{} || result.ptr != end || n < 4096 || n > 245760 || n % 128)
+        throw std::runtime_error("Vocabulary prefix requires a multiple of 128 from 4096 through 245760");
+    return n;
+}
+
+void configurePrefix(int prefix, bool qwen35, bool stock) {
+    if (!prefix) {
+        unsetenv("TF_XE_VOCAB_PREFIX");
+        return;
+    }
+    if (!qwen35 || stock)
+        throw std::runtime_error("--fast-vocab requires the optimized Qwen3.5-0.8B Q8_0 backend");
+    if (setenv("TF_XE_VOCAB_PREFIX", std::to_string(prefix).c_str(), 1))
+        throw std::runtime_error("Unable to configure fast vocabulary");
+    std::cerr << "Approximate output vocabulary on single-vector Xe projections: first "
+              << prefix << " IDs plus final 512. Output quality may change.\n";
+}
+
 struct Options {
     std::string path;
     std::string metrics;
     std::string kv = "auto";
     std::vector<std::string> prompts;
     int limit = 64;
+    int prefix = 0;
     bool check = false;
     bool stock = false;
 };
@@ -35,7 +61,8 @@ Options parse(int argc, char** argv) {
     opt.path = std::string(home ? home : ".") + "/models/Qwen3-0.6B-Q8_0.gguf";
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--check") opt.check = true;
+        if (arg == "--fast-vocab" && i+1 < argc) opt.prefix = parsePrefix(argv[++i]);
+        else if (arg == "--check") opt.check = true;
         else if (arg == "--stock") opt.stock = true;
         else if (arg == "--model" && i+1 < argc) opt.path = argv[++i];
         else if (arg == "--kv" && i+1 < argc) {
@@ -59,6 +86,8 @@ Options parse(int argc, char** argv) {
                          "tfactory [--model GGUF] [--tokens N] [--metrics FILE] [--check] [--stock] \"prompt\" [\"prompt\" ...]\n"
                          "  serve  start OpenAI-compatible HTTP server at http://127.0.0.1:8080/v1\n"
                          "  chat   launch interactive chat (default when run with no arguments on a terminal)\n"
+                         "--draft-vocab N uses the built-in MTP draft layer in chat/serve. Only proposals use a restricted vocabulary.\n"
+                         "--fast-vocab N restricts output on single-vector Qwen3.5 projections to the first N and last 512 IDs (approximate, also for chat/serve).\n"
                          "--kv auto|f16|mixed|q8 selects KV format (allocates >= 10K / 10240 up to 32K).\n"
                          "--metrics writes phase summaries and timestamped sensor readings to a new JSON file.\n"
                          "Qwen3-0.6B or Qwen3.5-0.8B Q8_0 GGUF. Use - for stdin. --stock selects stock llama.cpp.\n";
@@ -99,12 +128,12 @@ Model load(const std::string& path, ggml_backend_dev_t device, int expectedVocab
 }
 
 Context makeContext(llama_model* model, int capacity, bool cpu, int sequences = 1,
-                    ggml_type keyCache = GGML_TYPE_F16, ggml_type valueCache = GGML_TYPE_F16) {
+                    ggml_type keyCache = GGML_TYPE_F16, ggml_type valueCache = GGML_TYPE_F16, int outputs = 1) {
     auto params = llama_context_default_params();
     params.n_ctx = capacity;
     params.n_seq_max = sequences;
     params.kv_unified = true;
-    params.n_outputs_max = sequences;
+    params.n_outputs_max = std::max(outputs, sequences);
     params.n_batch = 1024;
     params.n_ubatch = 512;
     params.n_threads = cpu ? 4 : 1;
@@ -173,7 +202,20 @@ void checkReference(const Options& opt, const Weights& weights, const Request& r
         batch.add(0, request.prompt[i], i, i+1 == request.prompt.size());
     }
     batch.submit();
-    checkLogits(logits(cpu.get()), {scores, static_cast<size_t>(weights.vocabSize)});
+    if (opt.prefix) {
+        const float* cpuScores = logits(cpu.get());
+        std::vector<float> expected(cpuScores, cpuScores + weights.vocabSize);
+        std::vector<float> actual(scores, scores + weights.vocabSize);
+        for (int i = opt.prefix; i < tailStart; ++i) {
+            if (actual[i] != -std::numeric_limits<float>::infinity())
+                throw std::runtime_error("Expected all omitted logits to be masked");
+            expected[i] = actual[i] = 0;
+        }
+        std::cerr << "Retained logits only | ";
+        checkLogits(expected.data(), actual);
+    } else {
+        checkLogits(logits(cpu.get()), {scores, static_cast<size_t>(weights.vocabSize)});
+    }
     if (greedy(scores, weights.vocabSize) != std::max_element(scores, scores + weights.vocabSize) - scores)
         throw std::runtime_error("AVX2 token selection disagrees with reference");
 }
@@ -181,6 +223,9 @@ void checkReference(const Options& opt, const Weights& weights, const Request& r
 void run(const Options& opt) {
     const auto launch = Clock::now();
     Weights weights(opt.path);
+    configurePrefix(opt.prefix, weights.isQwen35, opt.stock);
+    if (opt.prefix && opt.prompts.size() != 1)
+        throw std::runtime_error("--fast-vocab requires a single prompt");
     auto device = iris();
     auto model = load(opt.path, device, weights.vocabSize);
     auto vocab = llama_model_get_vocab(model.get());
@@ -209,6 +254,26 @@ void run(const Options& opt) {
     auto allocated = llama_n_ctx_seq(ctx.get());
     double kvMiB = double(allocated)*weights.kvLayers*(ggml_row_size(key,weights.kvWidth)+ggml_row_size(value,weights.kvWidth))/1048576;
     TokenBatch batch(ctx.get());
+    if (opt.check && !opt.prefix && std::getenv("TF_CHECK_COLUMNS")) {
+        auto gpu = makeContext(model.get(), 512, false, 1, key, value, 4);
+        auto reference = load(opt.path, nullptr, weights.vocabSize);
+        auto cpu = makeContext(reference.get(), 512, true, 1, key, value, 4);
+        TokenBatch xb(gpu.get()), cb(cpu.get());
+        int pos = 0;
+        for (int width : {2, 3, 4, 1}) {
+            for (int j = 0; j < width; ++j, ++pos) {
+                const auto token = requests.front().prompt.at(pos);
+                xb.add(0, token, pos, true);
+                cb.add(0, token, pos, true);
+            }
+            xb.submit();
+            cb.submit();
+            for (int j = 0; j < width; ++j)
+                checkLogits(logits(cpu.get(), j), {logits(gpu.get(), j), size_t(weights.vocabSize)});
+        }
+        std::cerr << "Verified all 10 output positions\n";
+        return;
+    }
     Sampler sampler(nullptr, llama_sampler_free);
     if (opt.stock) {
         sampler.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
@@ -259,7 +324,7 @@ void run(const Options& opt) {
         promptScores.assign(scores, scores + weights.vocabSize);
     }
 
-    const llama_token firstToken = requests.front().next;
+    std::vector<llama_token> checkedTokens;
     int decoded = 0;
     int generated = 0;
     double firstStep = 0;
@@ -277,8 +342,10 @@ void run(const Options& opt) {
             else request.answer.append(piece, n);
             if (step > 0) telemetry.progress(++decoded);
             ++generated;
-            if (step+1 < opt.limit)
+            if (step+1 < opt.limit) {
+                if (opt.check) checkedTokens.push_back(token);
                 request.outputIndex = batch.add(seq, token, request.prompt.size()+step, true);
+            }
         }
         if (batch.empty()) break;
         submit();
@@ -297,8 +364,13 @@ void run(const Options& opt) {
         checkReference(opt, weights, requests.front(), promptScores.data());
         if (!decodeScores.empty()) {
             auto extended = requests.front();
-            extended.prompt.push_back(firstToken);
+            extended.prompt.push_back(checkedTokens.front());
             checkReference(opt, weights, extended, decodeScores.data());
+            // Check the accumulated recurrent state against a CPU replay of the same tokens.
+            if (checkedTokens.size() > 1) {
+                extended.prompt.insert(extended.prompt.end(), checkedTokens.begin()+1, checkedTokens.end());
+                checkReference(opt, weights, extended, logits(ctx.get()));
+            }
         }
     }
     if (requests.size() > 1) {
@@ -321,9 +393,20 @@ void run(const Options& opt) {
 [[noreturn]] void launchTool(bool serve, int argc, char** argv) {
     bool stock = false;
     bool helpOnly = false;
+    int prefix = 0, draftPrefix = 0;
     std::vector<std::string> userArgs;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
+        if (arg == "--draft-vocab") {
+            if (++i == argc) throw std::runtime_error("Missing --draft-vocab value");
+            draftPrefix = parsePrefix(argv[i]);
+            continue;
+        }
+        if (arg == "--fast-vocab") {
+            if (++i == argc) throw std::runtime_error("Missing --fast-vocab value");
+            prefix = parsePrefix(argv[i]);
+            continue;
+        }
         if (arg == "--stock") {
             stock = true;
             continue;
@@ -355,6 +438,15 @@ void run(const Options& opt) {
         }
     } catch (...) {
     }
+    if (draftPrefix) {
+        if (!qwen35 || stock || prefix || hasFlag({"--spec-type", "--model-draft", "-md"}))
+            throw std::runtime_error("--draft-vocab selects built-in Qwen3.5 MTP and requires full target vocabulary");
+        if (setenv("TF_XE_DRAFT_PREFIX", std::to_string(draftPrefix).c_str(), 1))
+            throw std::runtime_error("Cannot configure draft vocabulary");
+        userArgs.insert(userArgs.end(), {"--spec-type", "draft-mtp"});
+        std::cerr << "MTP proposal prefix " << draftPrefix << " plus 512 tail IDs, full vocabulary verification.\n";
+    }
+    configurePrefix(prefix, qwen35, stock);
     const char* defaultKv = qwen35 ? "f16" : "q8_0";
     const std::string binPath = std::string(TF_LLAMA_BIN_DIR) + "/" + (serve ? "llama-server" : "llama-cli");
 
@@ -365,11 +457,16 @@ void run(const Options& opt) {
             for (const auto& v : vals) args.push_back(v);
         };
         addDefault({"-m", "--model"}, {"-m", modelPath});
+        if (draftPrefix) addDefault({"--spec-draft-n-max"}, {"--spec-draft-n-max", "2"});
         addDefault({"-ngl", "--gpu-layers"}, {"-ngl", "99"});
         addDefault({"-fa", "--flash-attn"}, {"-fa", "on"});
         addDefault({"-c", "--ctx-size"}, {"-c", std::to_string(minContext)});
         addDefault({"-t", "--threads"}, {"-t", "1"});
         addDefault({"-tb", "--threads-batch"}, {"-tb", "4"});
+        // CPU workers share the laptop's package power budget with the GPU.
+        if (!stock && !std::getenv("TF_XE_SPIN_WAIT") && !hasFlag({"--poll", "--poll-batch"})) {
+            args.insert(args.end(), {"--poll", "0", "--poll-batch", "0"});
+        }
         addDefault({"-ctk", "--cache-type-k"}, {"-ctk", defaultKv});
         addDefault({"-ctv", "--cache-type-v"}, {"-ctv", defaultKv});
         addDefault({"-rea", "--reasoning"}, {"--reasoning", "off"});
@@ -408,6 +505,7 @@ void run(const Options& opt) {
 } // namespace
 
 int main(int argc, char** argv) try {
+    unsetenv("TF_XE_DRAFT_PREFIX");
     if ((argc == 1 && isatty(STDIN_FILENO)) ||
         (argc >= 2 && (std::string_view(argv[1]) == "serve" || std::string_view(argv[1]) == "chat"))) {
         const bool serve = argc >= 2 && std::string_view(argv[1]) == "serve";

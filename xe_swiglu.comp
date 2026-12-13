@@ -6,6 +6,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint N_COLS = 1u;
 
 layout(push_constant) uniform parameter {
     uint ncols;
@@ -29,7 +30,7 @@ layout(binding = 2) writeonly buffer D  { float data_d[]; };
 layout(binding = 3) writeonly buffer Q8 { uint data_q8[]; };
 layout(binding = 4) readonly buffer F1  { float data_f1[]; };
 
-shared float smem_val[32];
+shared float smem_val[4][32];
 
 void main() {
     const uint sg_id = gl_SubgroupID;          // 0..31 (32 rows per workgroup)
@@ -37,16 +38,18 @@ void main() {
     const uint row   = gl_WorkGroupID.x * 32u + sg_id;
     const uint n_groups = p.ncols >> 9u;
     const uint row_u4   = n_groups * 34u;
+    const uint b_vec_u4 = (p.batch_stride_b >> 7u) * 9u;
 
-    float acc_g = 0.0;
-    float acc_u = 0.0;
+    float acc_g[N_COLS];
+    float acc_u[N_COLS];
+    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+        acc_g[c] = 0.0;
+        acc_u[c] = 0.0;
+    }
 
     for (uint g = 0u; g < n_groups; ++g) {
-        const uint x4_u4 = (g * 4u + (lane >> 2u)) * 9u;
         const uint sub   = lane & 3u;
-        const float d_b  = unpackHalf2x16(data_b[x4_u4][sub]).x;
-        const uvec4 xb0  = data_b[x4_u4 + 1u + 2u * sub];
-        const uvec4 xb1  = data_b[x4_u4 + 2u + 2u * sub];
+        const uint b_off = (g * 4u + (lane >> 2u)) * 9u;
 
         const uint wg_u4 = (2u * row * row_u4) + g * 34u;
         const uint wu_u4 = wg_u4 + row_u4;
@@ -56,48 +59,58 @@ void main() {
         const uvec4 wg0 = data_a[wg_u4 + 2u + lane];
         const uvec4 wg1 = data_a[wg_u4 + 18u + lane];
 
-        int sg = 0;
-        sg += dotPacked4x8EXT(int(wg0.x), int(xb0.x));
-        sg += dotPacked4x8EXT(int(wg0.y), int(xb0.y));
-        sg += dotPacked4x8EXT(int(wg0.z), int(xb0.z));
-        sg += dotPacked4x8EXT(int(wg0.w), int(xb0.w));
-        sg += dotPacked4x8EXT(int(wg1.x), int(xb1.x));
-        sg += dotPacked4x8EXT(int(wg1.y), int(xb1.y));
-        sg += dotPacked4x8EXT(int(wg1.z), int(xb1.z));
-        sg += dotPacked4x8EXT(int(wg1.w), int(xb1.w));
-        acc_g += (float(sg) * d_ag) * d_b;
-
         const vec2 su_sc_p = unpackHalf2x16(data_a[wu_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
         const float d_au = ((lane & 1u) == 0u) ? su_sc_p.x : su_sc_p.y;
         const uvec4 wu0 = data_a[wu_u4 + 2u + lane];
         const uvec4 wu1 = data_a[wu_u4 + 18u + lane];
 
-        int su = 0;
-        su += dotPacked4x8EXT(int(wu0.x), int(xb0.x));
-        su += dotPacked4x8EXT(int(wu0.y), int(xb0.y));
-        su += dotPacked4x8EXT(int(wu0.z), int(xb0.z));
-        su += dotPacked4x8EXT(int(wu0.w), int(xb0.w));
-        su += dotPacked4x8EXT(int(wu1.x), int(xb1.x));
-        su += dotPacked4x8EXT(int(wu1.y), int(xb1.y));
-        su += dotPacked4x8EXT(int(wu1.z), int(xb1.z));
-        su += dotPacked4x8EXT(int(wu1.w), int(xb1.w));
-        acc_u += (float(su) * d_au) * d_b;
+        [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+            const uint x4_u4 = c * b_vec_u4 + b_off;
+            const float d_b  = unpackHalf2x16(data_b[x4_u4][sub]).x;
+            const uvec4 xb0  = data_b[x4_u4 + 1u + 2u * sub];
+            const uvec4 xb1  = data_b[x4_u4 + 2u + 2u * sub];
+
+            int sg = 0;
+            sg += dotPacked4x8EXT(int(wg0.x), int(xb0.x));
+            sg += dotPacked4x8EXT(int(wg0.y), int(xb0.y));
+            sg += dotPacked4x8EXT(int(wg0.z), int(xb0.z));
+            sg += dotPacked4x8EXT(int(wg0.w), int(xb0.w));
+            sg += dotPacked4x8EXT(int(wg1.x), int(xb1.x));
+            sg += dotPacked4x8EXT(int(wg1.y), int(xb1.y));
+            sg += dotPacked4x8EXT(int(wg1.z), int(xb1.z));
+            sg += dotPacked4x8EXT(int(wg1.w), int(xb1.w));
+            acc_g[c] += (float(sg) * d_ag) * d_b;
+
+            int su = 0;
+            su += dotPacked4x8EXT(int(wu0.x), int(xb0.x));
+            su += dotPacked4x8EXT(int(wu0.y), int(xb0.y));
+            su += dotPacked4x8EXT(int(wu0.z), int(xb0.z));
+            su += dotPacked4x8EXT(int(wu0.w), int(xb0.w));
+            su += dotPacked4x8EXT(int(wu1.x), int(xb1.x));
+            su += dotPacked4x8EXT(int(wu1.y), int(xb1.y));
+            su += dotPacked4x8EXT(int(wu1.z), int(xb1.z));
+            su += dotPacked4x8EXT(int(wu1.w), int(xb1.w));
+            acc_u[c] += (float(su) * d_au) * d_b;
+        }
     }
 
-    const float g_val = subgroupAdd(acc_g);
-    const float u_val = subgroupAdd(acc_u);
-    const float val   = (g_val / (1.0 + exp(-g_val))) * u_val;
+    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+        const float g_val = subgroupAdd(acc_g[c]);
+        const float u_val = subgroupAdd(acc_u[c]);
+        const float val   = (g_val / (1.0 + exp(-g_val))) * u_val;
 
-    if (lane == 0u) {
-        data_d[row] = val;
-        smem_val[sg_id] = val;
+        if (lane == 0u) {
+            data_d[c * p.stride_d + row] = val;
+            smem_val[c][sg_id] = val;
+        }
     }
 
     if ((p.fusion_flags & 0x100u) != 0u) {
         barrier();
-        if (sg_id == 0u) {
-            const float v0 = smem_val[lane];
-            const float v1 = smem_val[lane + 16u];
+        if (sg_id < N_COLS) {
+            const uint c = sg_id;
+            const float v0 = smem_val[c][lane];
+            const float v1 = smem_val[c][lane + 16u];
             const float amax = subgroupMax(max(abs(v0), abs(v1)));
             const float sum_v = subgroupAdd(v0 + v1);
             const float d = amax / 127.0;
@@ -114,7 +127,8 @@ void main() {
             const int q1_3 = subgroupShuffleXor(q1, 3u);
 
             const uint b_idx = gl_WorkGroupID.x;
-            const uint x4_u = (b_idx >> 2u) * 36u;
+            const uint q8_col_u = c * ((p.stride_d >> 7u) * 36u);
+            const uint x4_u = q8_col_u + (b_idx >> 2u) * 36u;
             const uint sub  = b_idx & 3u;
 
             if ((lane & 3u) == 0u) {

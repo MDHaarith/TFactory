@@ -23,6 +23,8 @@ shared float smem_ss[8];
 void main() {
     const uint sg_id = gl_SubgroupID;           // 0..7 (8 * 128 = 1024)
     const uint lane  = gl_SubgroupInvocationID; // 0..15
+    const uint row   = gl_WorkGroupID.y;
+    const uint a_row_off = row * p.ncols;
 
     float v0[4], v1[4];
     float w0[4], w1[4];
@@ -31,8 +33,8 @@ void main() {
     [[unroll]] for (uint b = 0u; b < 4u; ++b) {
         const uint idx0 = sg_id * 128u + b * 32u + lane;
         const uint idx1 = idx0 + 16u;
-        v0[b] = data_a[idx0];
-        v1[b] = data_a[idx1];
+        v0[b] = data_a[a_row_off + idx0];
+        v1[b] = data_a[a_row_off + idx1];
         w0[b] = data_b[idx0];
         w1[b] = data_b[idx1];
         ss += v0[b] * v0[b] + v1[b] * v1[b];
@@ -47,14 +49,14 @@ void main() {
     const float tot_ss = (smem_ss[0] + smem_ss[1]) + (smem_ss[2] + smem_ss[3]) +
                          (smem_ss[4] + smem_ss[5]) + (smem_ss[6] + smem_ss[7]);
     const float inv_rms = inversesqrt(tot_ss / float(p.ncols) + p.eps);
-    const uint x4_u = sg_id * 36u;
+    const uint x4_u = row * ((p.ncols >> 7u) * 36u) + sg_id * 36u;
 
     [[unroll]] for (uint b = 0u; b < 4u; ++b) {
         const float y0 = (v0[b] * inv_rms) * w0[b];
         const float y1 = (v1[b] * inv_rms) * w1[b];
         const uint idx0 = sg_id * 128u + b * 32u + lane;
-        data_d[idx0]       = y0;
-        data_d[idx0 + 16u] = y1;
+        data_d[a_row_off + idx0]       = y0;
+        data_d[a_row_off + idx0 + 16u] = y1;
 
         if (p.emit_q8 != 0u) {
             const float amax = subgroupMax(max(abs(y0), abs(y1)));

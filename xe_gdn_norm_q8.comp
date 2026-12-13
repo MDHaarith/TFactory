@@ -11,6 +11,7 @@ layout(push_constant) uniform parameter {
     uint emit_q8;
     uint apply_silu;
     uint z_off;
+    uint z_tok_v4;
 } p;
 
 layout(binding = 0) readonly  buffer X  { vec4 data_x[]; };
@@ -25,13 +26,16 @@ void main() {
 
     const uint lane = gl_SubgroupInvocationID;
     const uint base = h * 32u + lane * 2u;
+    const uint tok  = h >> 4u;
+    const uint h_t  = h & 15u;
+    const uint z_base = p.z_off + tok * p.z_tok_v4 + h_t * 32u + lane * 2u;
 
     const vec4 x0 = data_x[base + 0u];
     const vec4 x1 = data_x[base + 1u];
     const vec4 w0 = data_w[lane * 2u + 0u];
     const vec4 w1 = data_w[lane * 2u + 1u];
-    vec4 z0 = data_z[p.z_off + base + 0u];
-    vec4 z1 = data_z[p.z_off + base + 1u];
+    vec4 z0 = data_z[z_base + 0u];
+    vec4 z1 = data_z[z_base + 1u];
     if (p.apply_silu != 0u) {
         z0 = z0 / (vec4(1.0) + exp(-z0));
         z1 = z1 / (vec4(1.0) + exp(-z1));
