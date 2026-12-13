@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 namespace {
-constexpr int minContext = 10240;
+constexpr int minContext = 15360;
 constexpr int maxContext = 32768;
 static_assert(minContext % 256 == 0 && minContext <= maxContext);
 using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
@@ -88,7 +88,7 @@ Options parse(int argc, char** argv) {
                          "  chat   launch interactive chat (default when run with no arguments on a terminal)\n"
                          "--draft-vocab N uses the built-in MTP draft layer in chat/serve. Only proposals use a restricted vocabulary.\n"
                          "--fast-vocab N restricts output on single-vector Qwen3.5 projections to the first N and last 512 IDs (approximate, also for chat/serve).\n"
-                         "--kv auto|f16|mixed|q8 selects KV format (allocates >= 10K / 10240 up to 32K).\n"
+                         "--kv auto|f16|mixed|q8 selects KV format (allocates >= 15K / 15360 up to 32K).\n"
                          "--metrics writes phase summaries and timestamped sensor readings to a new JSON file.\n"
                          "Qwen3-0.6B or Qwen3.5-0.8B Q8_0 GGUF. Use - for stdin. --stock selects stock llama.cpp.\n";
             std::exit(0);
@@ -239,8 +239,8 @@ void run(const Options& opt) {
     if (budget > maxContext)
         throw std::runtime_error("32768-token context exceeded, including output budgets");
 
-    // Allocate at least 10K context (10240 tokens) by default, growing by
-    // 256-token attention pages up to 32K when the request budget exceeds 10K.
+    // Allocate at least 15K context (15360 tokens) by default, growing by
+    // 256-token attention pages up to 32K when the request budget exceeds 15K.
     int capacity = opt.stock ? maxContext : int(std::max<size_t>(minContext, (budget + 255) / 256 * 256));
     std::string kv = opt.kv;
     if (kv == "auto") {
@@ -478,6 +478,8 @@ void run(const Options& opt) {
             addDefault({"-kvu", "--kv-unified", "-no-kvu", "--no-kv-unified"}, {"-kvu"});
             addDefault({"--host"}, {"--host", "127.0.0.1"});
             addDefault({"--port"}, {"--port", "8080"});
+            if (std::filesystem::exists(TF_UI_DIR))
+                addDefault({"--path", "--ui", "--webui", "--no-ui", "--no-webui"}, {"--path", TF_UI_DIR});
         }
     }
     args.insert(args.end(), userArgs.begin(), userArgs.end());

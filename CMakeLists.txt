@@ -22,7 +22,8 @@ target_link_libraries(tfactory PRIVATE xe_vulkan runtime Threads::Threads)
 target_compile_options(tfactory PRIVATE -mavx2)
 target_compile_definitions(tfactory PRIVATE
     TF_XE_LIB_DIR="${CMAKE_CURRENT_BINARY_DIR}/xe"
-    TF_LLAMA_BIN_DIR="${LIB_DIR}")
+    TF_LLAMA_BIN_DIR="${LIB_DIR}"
+    TF_UI_DIR="${CMAKE_CURRENT_SOURCE_DIR}/ui")
 
 enable_testing()
 add_test(NAME xe_q8_decode COMMAND tfactory --check --tokens 6
