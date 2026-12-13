@@ -38,7 +38,7 @@ void main() {
     const float w2 = data_w[w_base + 2u];
     const float w3 = data_w[w_base + 3u];
 
-    float hist[7]; // max 3 + n_t (n_t <= 4)
+    float hist[11]; // max 3 + n_t (n_t <= 8)
     hist[0] = s0;
     hist[1] = s1;
     hist[2] = s2;

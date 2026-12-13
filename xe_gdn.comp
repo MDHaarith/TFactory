@@ -3,23 +3,26 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Specialized Iris Xe SIMD16 Gated DeltaNet with direct StateOut write (eliminates trailing 1 MiB CPY).
+// Specialized Iris Xe SIMD16 Gated DeltaNet with direct StateOut write + speculative replay.
 layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter {
     uint H;
     uint n_tokens;
-    uint n_seqs;
     float scale;
-    uint sq1, sq2, sq3, q_off;
-    uint sk1, sk2, sk3, k_off;
-    uint sv1, sv2, sv3, v_off;
-    uint sg1, sg2, sg3, g_off;
-    uint sb1, sb2, sb3, b_off;
+    uint sq1, sq2, q_off;
+    uint sk1, sk2, k_off;
+    uint sv1, sv2, v_off;
+    uint sg1, sg2, g_off;
+    uint sb1, sb2, b_off;
     uint s_in_off;
     uint s_out_off;
     uint d_off;
-    uint write_out_state;
+    uint flags; // bit0=write_out_state, bit1=replay, bit2=keep, bits8..23=n_pend
+    uint spk1, spk2, pk_off;
+    uint spv1, spv2, pv_off;
+    uint spg1, spg2, pgb_off;
+    uint nrep_off;
 } p;
 
 layout(binding = 0) readonly  buffer QBuf        { float data_q[]; };
@@ -30,16 +33,24 @@ layout(binding = 4) readonly  buffer BetaBuf     { float data_beta[]; };
 layout(binding = 5)           buffer StateBuf    { float data_state[]; };
 layout(binding = 6)           buffer DstBuf      { float data_dst[]; };
 layout(binding = 7)           buffer StateOutBuf { float data_state_out[]; };
+layout(binding = 8)  readonly buffer PKBuf       { float data_pk[]; };
+layout(binding = 9)  readonly buffer PVBuf       { float data_pv[]; };
+layout(binding = 10) readonly buffer PGBBuf      { float data_pgb[]; };
+layout(binding = 11) readonly buffer NRepBuf     { int   data_n_rep[]; };
 
 void main() {
     const uint head_id = gl_WorkGroupID.x;
-    const uint seq_id  = gl_WorkGroupID.y;
     const uint col     = gl_WorkGroupID.z;
     const uint lane    = gl_SubgroupInvocationID;
 
     const uint iq1 = head_id; // neq1 == H in Qwen3.5 (16 == 16)
     const uint state_size = 128u * 128u;
-    const uint state_base = (seq_id * p.H + head_id) * state_size;
+    const uint state_base = head_id * state_size;
+
+    const bool write_out = (p.flags & 1u) != 0u;
+    const bool replay    = (p.flags & 2u) != 0u;
+    const bool keep      = (p.flags & 4u) != 0u;
+    const uint n_pend    = p.flags >> 8u;
 
     float s_shard[8];
     [[unroll]] for (uint r = 0u; r < 8u; ++r) {
@@ -47,14 +58,50 @@ void main() {
         s_shard[r] = data_state[p.s_in_off + state_base + col * 128u + row];
     }
 
-    uint attn_off = p.d_off + (seq_id * p.n_tokens * p.H + head_id) * 128u;
+    if (replay) {
+        const uint n_r = uint(clamp(data_n_rep[p.nrep_off], 0, int(n_pend)));
+        for (uint t = 0u; t < n_r; ++t) {
+            const uint k_off = p.pk_off + t * p.spk2 + iq1 * p.spk1;
+            const uint v_off = p.pv_off + t * p.spv2 + head_id * p.spv1;
+            const uint g_off = p.pgb_off + t * p.spg2 + head_id * p.spg1;
+
+            const float beta_val = data_pgb[g_off + n_pend * p.spg2];
+            const float g_val    = exp(data_pgb[g_off]);
+            const float v_val    = data_pv[v_off + col];
+
+            float k_reg[8];
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                k_reg[r] = data_pk[k_off + r * 16u + lane];
+            }
+
+            float kv_shard = 0.0;
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                kv_shard += g_val * s_shard[r] * k_reg[r];
+            }
+            const float kv_col = subgroupAdd(kv_shard);
+            const float delta_col = (v_val - kv_col) * beta_val;
+
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
+            }
+        }
+
+        if (keep && write_out) {
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                const uint row = r * 16u + lane;
+                data_state_out[p.s_out_off + state_base + col * 128u + row] = s_shard[r];
+            }
+        }
+    }
+
+    uint attn_off = p.d_off + head_id * 128u;
 
     for (uint t = 0u; t < p.n_tokens; ++t) {
-        const uint q_off = p.q_off + seq_id * p.sq3 + t * p.sq2 + iq1 * p.sq1;
-        const uint k_off = p.k_off + seq_id * p.sk3 + t * p.sk2 + iq1 * p.sk1;
-        const uint v_off = p.v_off + seq_id * p.sv3 + t * p.sv2 + head_id * p.sv1;
-        const uint g_off = p.g_off + seq_id * p.sg3 + t * p.sg2 + head_id * p.sg1;
-        const uint b_off = p.b_off + seq_id * p.sb3 + t * p.sb2 + head_id * p.sb1;
+        const uint q_off = p.q_off + t * p.sq2 + iq1 * p.sq1;
+        const uint k_off = p.k_off + t * p.sk2 + iq1 * p.sk1;
+        const uint v_off = p.v_off + t * p.sv2 + head_id * p.sv1;
+        const uint g_off = p.g_off + t * p.sg2 + head_id * p.sg1;
+        const uint b_off = p.b_off + t * p.sb2 + head_id * p.sb1;
 
         const float beta_val = data_beta[b_off];
         const float g_val    = exp(data_g[g_off]);
@@ -87,16 +134,10 @@ void main() {
         attn_off += 128u * p.H;
     }
 
-    if (p.write_out_state != 0u) {
+    if (write_out && !(replay && keep)) {
         [[unroll]] for (uint r = 0u; r < 8u; ++r) {
             const uint row = r * 16u + lane;
             data_state_out[p.s_out_off + state_base + col * 128u + row] = s_shard[r];
-        }
-    } else {
-        const uint dst_s_base = p.d_off + 128u * p.H * p.n_tokens * p.n_seqs + state_base;
-        [[unroll]] for (uint r = 0u; r < 8u; ++r) {
-            const uint row = r * 16u + lane;
-            data_dst[dst_s_base + col * 128u + row] = s_shard[r];
         }
     }
 }

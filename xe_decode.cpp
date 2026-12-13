@@ -68,6 +68,11 @@ const uint32_t xe_gdn_conv_silu_shader[] = {
 };
 const size_t xe_gdn_conv_silu_shader_size = sizeof(xe_gdn_conv_silu_shader);
 
+const uint32_t xe_topk_shortlist_shader[] = {
+#include "xe_topk_shortlist.inc"
+};
+const size_t xe_topk_shortlist_shader_size = sizeof(xe_topk_shortlist_shader);
+
 uint32_t xe_rows() {
     return 2;
 }
@@ -95,7 +100,7 @@ bool xe_eligible_weight(ggml_backend_vk_context* ctx, const ggml_tensor* weight)
 
 bool xe_decode_matrix(ggml_backend_vk_context* ctx, const ggml_tensor* weight, const ggml_tensor* input) {
     if (!input || input->type != GGML_TYPE_F32 ||
-        !ggml_is_matrix(input) || input->ne[1] < 1 || input->ne[1] > 4 ||
+        !ggml_is_matrix(input) || input->ne[1] < 1 || input->ne[1] > 8 ||
         (input->ne[1] > 1 && std::getenv("TF_XE_NO_VERIFY_KERNELS")) ||
         !ggml_is_contiguous(input))
         return false;
@@ -200,7 +205,7 @@ bool xe_can_fuse_gdn_norm_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph*
     }
     const auto* src0 = rms->src[0];
     if (!src0 || src0->type != GGML_TYPE_F32 || m2->type != GGML_TYPE_F32 ||
-        src0->ne[0] != 128 || src0->ne[1] != 16 || src0->ne[2] < 1 || src0->ne[2] > 4 || src0->ne[3] != 1 ||
+        src0->ne[0] != 128 || src0->ne[1] != 16 || src0->ne[2] < 1 || src0->ne[2] > 8 || src0->ne[3] != 1 ||
         !ggml_is_contiguous(src0) || !ggml_is_contiguous(m2) || !ggml_are_same_shape(src0, m2))
         return false;
     const auto* w = (m1->src[0] == rms) ? m1->src[1] : m1->src[0];
@@ -270,7 +275,7 @@ bool xe_can_fuse_ssm_gate_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph*
     if (!alpha || !dt || !beta || !a)
         return false;
     const int64_t n_t = alpha->ne[1];
-    if (n_t < 1 || n_t > 4)
+    if (n_t < 1 || n_t > 8)
         return false;
     auto is_alpha = [&](const ggml_tensor* t) {
         return t->type == GGML_TYPE_F32 && t->ne[0] == 16 && t->ne[1] == n_t &&
@@ -295,7 +300,7 @@ bool xe_can_fuse_ssm_gate(ggml_backend_vk_context* ctx, const ggml_cgraph* graph
     return true;
 }
 
-static bool xe_can_fuse_gdn_cpy_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph,
+bool xe_can_fuse_gdn_cpy_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph,
                                int idx_gdn, int idx_cpy) {
     if (!ctx || idx_gdn < 0 || idx_cpy <= idx_gdn || idx_cpy >= graph->n_nodes ||
         !xe_supported(ctx->device) || std::getenv("TF_NO_FUSION"))
@@ -304,8 +309,24 @@ static bool xe_can_fuse_gdn_cpy_nodes(ggml_backend_vk_context* ctx, const ggml_c
     const auto* cpy = graph->nodes[idx_cpy];
     if (gdn->op != GGML_OP_GATED_DELTA_NET || cpy->op != GGML_OP_CPY)
         return false;
-    if (gdn->src[6] != nullptr || ggml_get_op_params_i32(gdn, 0) != 1)
+    if (ggml_get_op_params_i32(gdn, 0) != 1)
         return false;
+    if (gdn->src[6] != nullptr) {
+        const auto* pk = gdn->src[6];
+        const auto* pv = gdn->src[7];
+        const auto* pgb = gdn->src[8];
+        const auto* nrep = gdn->src[9];
+        const int32_t n_pend = ggml_get_op_params_i32(gdn, 1);
+        if (!pk || !pv || !pgb || !nrep || n_pend < 1 ||
+            pk->type != GGML_TYPE_F32 || pv->type != GGML_TYPE_F32 ||
+            pgb->type != GGML_TYPE_F32 || nrep->type != GGML_TYPE_I32 ||
+            pk->nb[0] != sizeof(float) || pv->nb[0] != sizeof(float) ||
+            (pk->nb[1] % 4) || (pk->nb[2] % 4) ||
+            (pv->nb[1] % 4) || (pv->nb[2] % 4) ||
+            (pgb->nb[1] % 4) || (pgb->nb[2] % 4) ||
+            pgb->ne[2] < 2 * n_pend)
+            return false;
+    }
     const auto* q = gdn->src[0];
     const auto* k = gdn->src[1];
     const auto* v = gdn->src[2];
@@ -342,7 +363,7 @@ static bool xe_can_fuse_gdn_cpy_nodes(ggml_backend_vk_context* ctx, const ggml_c
     // Only the attention prefix remains in the GDN result. Its other consumer
     // must be a view of that prefix, never a reader of the omitted state tail.
     bool attention = false;
-    for (int j = idx_gdn + 1; j < graph->n_nodes && j <= idx_gdn + 12; ++j) {
+    for (int j = idx_gdn + 1; j < graph->n_nodes && j <= idx_gdn + 24; ++j) {
         const auto* t = graph->nodes[j];
         if (t->op == GGML_OP_VIEW && t->src[0] == gdn && t->view_src == gdn &&
             t->view_offs == 0 && ggml_nbytes(t) == s_off_bytes) {
@@ -390,7 +411,7 @@ static bool xe_can_fuse_gdn_conv_silu_nodes(ggml_backend_vk_context* ctx, const 
     const int64_t n_t = x->ne[0];
     if (cs->ne[0] != 3 || cs->ne[2] != 1 || cs->ne[3] != 1 || !ggml_is_contiguous(cs))
         return false;
-    if (n_t < 1 || n_t > 4 || x->ne[1] != nr || x->ne[2] != 1 || x->ne[3] != 1 ||
+    if (n_t < 1 || n_t > 8 || x->ne[1] != nr || x->ne[2] != 1 || x->ne[3] != 1 ||
         (x->nb[0] % sizeof(float)) != 0 || (x->nb[1] % sizeof(float)) != 0)
         return false;
     if (kw->ne[0] != 4 || kw->ne[1] != nr || kw->ne[2] != 1 || kw->ne[3] != 1 || !ggml_is_contiguous(kw))
@@ -421,12 +442,12 @@ bool xe_match_recurrent(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, 
     const int required = conv ? 3 : 1;
     for (int j = i + 1; j < graph->n_nodes && j <= i + 12 && count < required; ++j) {
         const auto* t = graph->nodes[j];
-        if (ggml_is_empty(t)) continue;
         if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
             t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE) {
             if (t->view_src == first && t->view_offs != 0) state = j;
             continue;
         }
+        if (ggml_is_empty(t)) continue;
         ops[count++] = j;
     }
     if (count != required || state < 0 || graph->nodes[ops[0]]->src[0] != graph->nodes[state] ||
@@ -471,29 +492,45 @@ void xe_dispatch_recurrent(ggml_backend_vk_context* ctx, vk_context& subctx, ggm
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {h, in, w, cell, dst}, pc, {pc.channels, 1, 1});
         return;
     }
+    const bool replay = node->src[6] != nullptr;
+    const uint32_t keep = replay && ggml_get_op_params_i32(node, 2) != 0 ? 1u : 0u;
+    const uint32_t n_pend = replay ? uint32_t(ggml_get_op_params_i32(node, 1)) : 0u;
     struct {
-        uint32_t heads, tokens, sequences;
+        uint32_t heads, tokens;
         float scale;
-        uint32_t strides[5][4];
-        uint32_t state_in, state_out, dst, direct;
+        uint32_t strides[5][3];
+        uint32_t state_in, state_out, dst, flags;
+        uint32_t r_strides[3][3];
+        uint32_t nrep_off;
     } pc{};
-    static_assert(sizeof(pc) == 112);
+    static_assert(sizeof(pc) == 128);
     pc.heads = uint32_t(node->src[2]->ne[1]);
     pc.tokens = uint32_t(node->src[2]->ne[2]);
-    pc.sequences = 1;
     pc.scale = 1.0f / std::sqrt(128.0f);
-    pc.direct = 1;
+    pc.flags = 1u | (replay ? 2u : 0u) | (keep ? 4u : 0u) | (n_pend << 8);
     vk_subbuffer inputs[5];
     for (int i = 0; i < 5; ++i) {
         auto* t = node->src[i];
-        for (int j = 0; j < 3; ++j) pc.strides[i][j] = uint32_t(t->nb[j+1]/4);
-        inputs[i] = bind(t, pc.strides[i][3]);
+        pc.strides[i][0] = uint32_t(t->nb[1] / 4);
+        pc.strides[i][1] = uint32_t(t->nb[2] / 4);
+        inputs[i] = bind(t, pc.strides[i][2]);
     }
     auto state = bind(node->src[5], pc.state_in);
     auto out = bind(copy, pc.state_out);
     auto dst = bind(node, pc.dst);
+    vk_subbuffer rep[4] = {state, state, state, state};
+    if (replay) {
+        for (int i = 0; i < 3; ++i) {
+            auto* t = node->src[6 + i];
+            pc.r_strides[i][0] = uint32_t(t->nb[1] / 4);
+            pc.r_strides[i][1] = uint32_t(t->nb[2] / 4);
+            rep[i] = bind(t, pc.r_strides[i][2]);
+        }
+        rep[3] = bind(node->src[9], pc.nrep_off);
+    }
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], state, dst, out}, pc, {pc.heads, 1, 128});
+        {inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], state, dst, out, rep[0], rep[1], rep[2], rep[3]},
+        pc, {pc.heads, 1, 128});
 }
 
 bool xe_can_fuse_swiglu(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index) {
@@ -964,6 +1001,9 @@ void xe_act_clear(ggml_backend_vk_context* ctx) {
     xe.act_tensors[1] = nullptr;
     xe.act_just_wrote = nullptr;
     xe.act_write_slot = 0;
+    xe.draft_logits_tensor = nullptr;
+    xe.draft_logits_pad = nullptr;
+    xe.draft_prefix = 0;
 }
 
 void xe_act_invalidate(ggml_backend_vk_context* ctx, const ggml_tensor* written) {

@@ -30,7 +30,7 @@ layout(binding = 2) writeonly buffer D  { float data_d[]; };
 layout(binding = 3) writeonly buffer Q8 { uint data_q8[]; };
 layout(binding = 4) readonly buffer F1  { float data_f1[]; };
 
-shared float smem_val[4][32];
+shared float smem_val[8][32];
 
 void main() {
     const uint sg_id = gl_SubgroupID;          // 0..31 (32 rows per workgroup)
@@ -112,12 +112,12 @@ void main() {
             const float v0 = smem_val[c][lane];
             const float v1 = smem_val[c][lane + 16u];
             const float amax = subgroupMax(max(abs(v0), abs(v1)));
-            const float sum_v = subgroupAdd(v0 + v1);
             const float d = amax / 127.0;
             const float dinv = (d != 0.0) ? (1.0 / d) : 0.0;
 
             const int q0 = int(round(v0 * dinv));
             const int q1 = int(round(v1 * dinv));
+            const float sum_q = subgroupAdd(float(q0 + q1));
 
             const int q0_1 = subgroupShuffleXor(q0, 1u);
             const int q0_2 = subgroupShuffleXor(q0, 2u);
@@ -141,7 +141,7 @@ void main() {
                     ((uint(q1_2) & 0xffu) << 16u) | ((uint(q1_3) & 0xffu) << 24u);
             }
             if (lane == 0u) {
-                data_q8[x4_u + sub] = packHalf2x16(vec2(d, sum_v * d));
+                data_q8[x4_u + sub] = packHalf2x16(vec2(d, sum_q * d));
             }
         }
     }

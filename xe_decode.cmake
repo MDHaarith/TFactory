@@ -15,7 +15,7 @@ endfunction()
 xe_edit([=[#include "ggml-vulkan-common.h"]=] [=[#include "xe_decode.hpp"
 #include <unordered_set>
 // Unused integer slots in the pinned MMVQ table hold the 2-4 column pipelines.
-static constexpr ggml_type xe_slots[] = {GGML_TYPE_Q8_0, GGML_TYPE_I8, GGML_TYPE_I16, GGML_TYPE_I32};]=])
+static constexpr ggml_type xe_slots[] = {GGML_TYPE_Q8_0, GGML_TYPE_I8, GGML_TYPE_I16, GGML_TYPE_I32, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I64, GGML_TYPE_F64};]=])
 xe_edit("ctx = new ggml_backend_vk_context;" "ctx = new XeContext;")
 xe_edit([=[    ggml_vk_cleanup(ctx);
 
@@ -57,14 +57,19 @@ xe_edit([=[                    const uint32_t rows = use_four_rows]=] [=[       
                             "xe_ssm_gate", xe_ssm_gate_shader_size, xe_ssm_gate_shader, "main", 6,
                             36, {1, 1, 1}, {}, 1, true, true, 16);
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][3],
-                            "xe_gdn", xe_gdn_shader_size, xe_gdn_shader, "main", 8,
-                            112, {1, 1, 1}, {}, 1, true, true, 16);
+                            "xe_gdn", xe_gdn_shader_size, xe_gdn_shader, "main", 12,
+                            128, {1, 1, 1}, {}, 1, true, true, 16);
                         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][4],
                             "xe_gdn_conv_silu", xe_gdn_conv_silu_shader_size, xe_gdn_conv_silu_shader, "main", 5,
                             40, {128, 1, 1}, {}, 1, true, true, 16);
-                        for (uint32_t n = 2; n <= 4; ++n) {
+                        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q8_1][5],
+                            "xe_topk_shortlist", xe_topk_shortlist_shader_size, xe_topk_shortlist_shader, "main", 2,
+                            20, {1, 1, 1}, {}, 1, true, true, 16);
+                        for (uint32_t n = 2; n <= 8; ++n) {
                             auto & slots = device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][xe_slots[n-1]];
                             const auto suffix = std::to_string(n);
+                            const uint32_t kp_rows = (n >= 5) ? 4u : 8u;
+                            const uint32_t kp_wg   = (n >= 5) ? 64u : 128u;
                             ggml_vk_create_pipeline(device, slots[0], ("xe_q8_verify_" + suffix).c_str(),
                                 xe_shader_size, xe_shader, "main", mul_mat_vec_num_bindings,
                                 sizeof(vk_mat_vec_push_constants), {2,1,1}, {128,0,n}, 1,true,true,16);
@@ -73,10 +78,10 @@ xe_edit([=[                    const uint32_t rows = use_four_rows]=] [=[       
                                 sizeof(vk_mat_vec_push_constants), {32,1,1}, {n}, 1,true,true,16);
                             ggml_vk_create_pipeline(device, slots[2], ("xe_head_verify_" + suffix).c_str(),
                                 xe_shader_size, xe_shader, "main", mul_mat_vec_num_bindings,
-                                sizeof(vk_mat_vec_push_constants), {8,1,1}, {128,1,n}, 1,true,true,16);
+                                sizeof(vk_mat_vec_push_constants), {kp_rows,1,1}, {kp_wg,1,n}, 1,true,true,16);
                             ggml_vk_create_pipeline(device, slots[3], ("xe_qkv_verify_" + suffix).c_str(),
                                 xe_qkv_shader_size, xe_qkv_shader, "main", mul_mat_vec_num_bindings,
-                                sizeof(vk_mat_vec_push_constants), {8,1,1}, {128,n}, 1,true,true,16);
+                                sizeof(vk_mat_vec_push_constants), {kp_rows,1,1}, {kp_wg,n}, 1,true,true,16);
                         }
                         continue;
                     }
@@ -370,6 +375,10 @@ xe_edit([=[    ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * 
             fusion_flags |= 0x200u;
             groups_x = prefix + (uint32_t(ne01) - tail_start) + (tail_start - prefix) / 16;
             groups_z = 1;
+            if (draft) {
+                static_cast<XeContext*>(ctx)->draft_logits_tensor = xe_base_tensor(cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+                static_cast<XeContext*>(ctx)->draft_prefix = prefix;
+            }
         }
     }
     if (xe_qkv) {
@@ -464,7 +473,7 @@ xe_edit([=[        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph
             graph->nodes[first_unused]->src[0]->ne[0] == 128 &&
             graph->nodes[first_unused]->src[0]->ne[1] == 16 &&
             graph->nodes[first_unused]->src[0]->ne[2] >= 1 &&
-            graph->nodes[first_unused]->src[0]->ne[2] <= 4 &&
+            graph->nodes[first_unused]->src[0]->ne[2] <= 8 &&
             graph->nodes[first_unused]->src[0]->ne[3] == 1) {
             int non_empty[4] = { first_unused, -1, -1, -1 };
             int ne_cnt = 1;
@@ -527,6 +536,89 @@ xe_edit([=[        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph
                     new_order.push_back(graph->nodes[ei]);
                     used_node_set.insert(graph->nodes[ei]);
                     used[ei] = true;
+                }
+                while (first_unused < graph->n_nodes && used[first_unused]) {
+                    first_unused++;
+                }
+                continue;
+            }
+        }
+        if (xe_supported(ctx->device) && !std::getenv("TF_NO_FUSION") && !std::getenv("TF_NO_RECURRENT_FUSION") &&
+            graph->nodes[first_unused]->op == GGML_OP_GATED_DELTA_NET &&
+            ggml_node_get_use_count(graph, first_unused) == 2 &&
+            !(graph->nodes[first_unused]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            ggml_tensor * gdn_node = graph->nodes[first_unused];
+            int cpy_idx = -1;
+            int st_idx = -1;
+            for (int k = first_unused + 1; k < std::min(first_unused + 24, graph->n_nodes); ++k) {
+                ggml_tensor * cand = graph->nodes[k];
+                if (!used[k] && cand->op == GGML_OP_CPY && cand->src[0] &&
+                    cand->src[0]->view_src == gdn_node && cand->src[0]->view_offs != 0 &&
+                    xe_can_fuse_gdn_cpy_nodes(ctx, graph, first_unused, k)) {
+                    auto xe_root = [](const ggml_tensor * t) -> const ggml_tensor * {
+                        while (t && t->view_src) t = t->view_src;
+                        return t;
+                    };
+                    const ggml_tensor * dst_root = xe_root(cand->src[1]);
+                    int found_st = -1;
+                    bool ok_gdn = dst_root && (dst_root->op == GGML_OP_NONE ||
+                        used_node_set.find(const_cast<ggml_tensor *>(dst_root)) != used_node_set.end());
+                    for (int c = first_unused + 1; ok_gdn && c < k; ++c) {
+                        if (used[c]) continue;
+                        if (graph->nodes[c] == cand->src[0]) {
+                            found_st = c;
+                        }
+                        if (!is_empty(graph->nodes[c])) {
+                            if (graph->nodes[c]->op != GGML_OP_CPY ||
+                                is_src_of(cand, graph->nodes[c]) ||
+                                !graph->nodes[c]->src[1] ||
+                                xe_root(graph->nodes[c]->src[1]) == dst_root) {
+                                ok_gdn = false;
+                                break;
+                            }
+                        } else if (is_src_of(cand, graph->nodes[c])) {
+                            const ggml_tensor * b = graph->nodes[c];
+                            while (b && is_empty(b)) b = b->src[0] ? b->src[0] : b->view_src;
+                            if (b && b != gdn_node && b->op != GGML_OP_NONE &&
+                                used_node_set.find(const_cast<ggml_tensor *>(b)) == used_node_set.end()) {
+                                ok_gdn = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok_gdn && found_st != -1 &&
+                        ggml_node_get_use_count(graph, found_st) == 1 &&
+                        !(graph->nodes[found_st]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                        cpy_idx = k;
+                        st_idx = found_st;
+                    }
+                    break;
+                }
+            }
+            if (cpy_idx != -1) {
+                std::vector<int> pull_idxs = { first_unused };
+                for (int c = first_unused + 1; c < cpy_idx; ++c) {
+                    if (!used[c] && is_empty(graph->nodes[c]) &&
+                        (c == st_idx || is_src_of(graph->nodes[cpy_idx], graph->nodes[c]))) {
+                        pull_idxs.push_back(c);
+                    }
+                }
+                pull_idxs.push_back(cpy_idx);
+                std::set<ggml_tensor *> seen;
+                for (int idx : pull_idxs) {
+                    ggml_tensor * node = graph->nodes[idx];
+                    for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                        ggml_tensor * src = node->src[s];
+                        if (src && seen.insert(src).second) {
+                            params->add_alloc_dep(params->user_data, src, graph->nodes[cpy_idx]);
+                        }
+                    }
+                    seen.insert(node);
+                }
+                for (int idx : pull_idxs) {
+                    new_order.push_back(graph->nodes[idx]);
+                    used_node_set.insert(graph->nodes[idx]);
+                    used[idx] = true;
                 }
                 while (first_unused < graph->n_nodes && used[first_unused]) {
                     first_unused++;
@@ -633,13 +725,14 @@ xe_edit([=[                match_pattern(hc_post_sigmoid_gate_pattern, j)) {]=]
                     xe_can_fuse_ssm_gate_nodes(ctx, graph, j, j + 1, j + 2, j + 3)) ||
                 (xe_supported(ctx->device) && !std::getenv("TF_NO_FUSION") &&
                     ((graph->nodes[j]->op == GGML_OP_RMS_NORM && graph->nodes[j]->src[0] && graph->nodes[j]->src[0]->ne[0] == 128) ||
-                     (graph->nodes[j]->op == GGML_OP_ADD && graph->nodes[j]->ne[0] == 16 && graph->nodes[j]->ne[1] <= 4 && graph->nodes[j]->ne[2] == 1) ||
+                     (graph->nodes[j]->op == GGML_OP_ADD && graph->nodes[j]->ne[0] == 16 && graph->nodes[j]->ne[1] <= 8 && graph->nodes[j]->ne[2] == 1) ||
                      (graph->nodes[j]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SIGMOID &&
                       graph->nodes[j]->ne[0] == 1 && graph->nodes[j]->ne[1] == 16 &&
-                      graph->nodes[j]->ne[2] <= 4 && graph->nodes[j]->ne[3] == 1) ||
+                      graph->nodes[j]->ne[2] <= 8 && graph->nodes[j]->ne[3] == 1) ||
                      (graph->nodes[j]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SILU &&
                       graph->nodes[j]->ne[0] == 128 && graph->nodes[j]->ne[1] == 16 &&
-                      graph->nodes[j]->ne[2] <= 4 && graph->nodes[j]->ne[3] == 1)))) {]=])
+                      graph->nodes[j]->ne[2] <= 8 && graph->nodes[j]->ne[3] == 1) ||
+                     (!std::getenv("TF_NO_RECURRENT_FUSION") && graph->nodes[j]->op == GGML_OP_GATED_DELTA_NET)))) {]=])
 xe_edit([=[        // mat-vec only
         if (ggml_nrows(mul) != 1) {
             return false;
@@ -695,7 +788,7 @@ xe_edit([=[    const bool norepeat = ggml_are_same_shape(src0, src1);
     if (xe_supported(ctx->device) && !std::getenv("TF_NO_FUSION") &&
         oi == 1 && !op_on_b && norepeat &&
         src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
-        mul->ne[0] == 2048 && mul->ne[1] >= 1 && mul->ne[1] <= 4 && mul->ne[2] == 1 && mul->ne[3] == 1 &&
+        mul->ne[0] == 2048 && mul->ne[1] >= 1 && mul->ne[1] <= 8 && mul->ne[2] == 1 && mul->ne[3] == 1 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(mul) &&
         ((src0->view_offs | src1->view_offs | mul->view_offs) % ctx->device->properties.limits.minStorageBufferOffsetAlignment) == 0) {
         vk_pipeline xe_p = ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][GGML_TYPE_Q8_1][1];
@@ -830,7 +923,7 @@ xe_edit([=[    const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_
     if (xe_supported(ctx->device) && ctx->fused_rms_norm_mode == RMS_NORM_MUL &&
         !ctx->do_add_rms_partials &&
         src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src0->ne[0] == 1024 && ggml_is_matrix(src0) && src0->ne[1] <= 4 && ggml_nelements(src1) == 1024 &&
+        src0->ne[0] == 1024 && ggml_is_matrix(src0) && src0->ne[1] <= 8 && ggml_nelements(src1) == 1024 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         vk_pipeline xe_p = ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][GGML_TYPE_Q8_0][4];
         if (xe_p) {
@@ -925,6 +1018,54 @@ xe_edit([=[    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof
                 ctx->prealloc_split_k_need_sync = true;
             }
             return;
+        }
+    }]=])
+xe_edit([=[void ggml_vk_pad(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {]=]
+[=[void ggml_vk_pad(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    auto * xe = static_cast<XeContext*>(ctx);
+    if (xe->draft_logits_tensor && xe_base_tensor(src0) == xe->draft_logits_tensor) {
+        xe->draft_logits_pad = dst;
+    }]=])
+xe_edit([=[    bool done_one_iter = false;
+    uint32_t dbl_buf_index = 0;
+    size_t dbl_buf_size;]=]
+[=[    bool done_one_iter = false;
+    uint32_t dbl_buf_index = 0;
+    size_t dbl_buf_size;
+    {
+        auto * xe = static_cast<XeContext*>(ctx);
+        const ggml_tensor * xe_b = src0;
+        while (xe_b && xe_b->view_src) xe_b = xe_b->view_src;
+        if (xe_supported(ctx->device) && nrows == 1 && ncols == 248320 && k <= 16 &&
+            ggml_is_contiguous(src0) && xe->draft_prefix &&
+            (xe_b == xe->draft_logits_pad || xe_b == xe->draft_logits_tensor) &&
+            (src0->view_offs % ctx->device->properties.limits.minStorageBufferOffsetAlignment) == 0) {
+            vk_pipeline xe_tk = ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][GGML_TYPE_Q8_1][5];
+            if (xe_tk) {
+                const uint32_t prefix = xe->draft_prefix;
+                const uint32_t tail_start = 247808u;
+                const uint32_t prefix_wgs = (prefix + 1023u) / 1024u;
+                const uint32_t total_wgs = prefix_wgs + (ncols - tail_start + 1023u) / 1024u;
+                const uint32_t num_dst_elements = total_wgs * k;
+                dbl_buf_size = ROUNDUP_POW2(size_t(num_dst_elements) * 2 * sizeof(int),
+                                            ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+                const size_t x_sz = dbl_buf_size * 2;
+                if (ctx->prealloc_size_x < x_sz) {
+                    ctx->prealloc_size_x = x_sz;
+                    ggml_vk_preallocate_buffers(ctx, subctx);
+                }
+                vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, src0);
+                vk_subbuffer tmp_buf = { ctx->prealloc_x, 0, dbl_buf_size };
+                struct { uint32_t prefix, tail_start, total_vocab, k, prefix_wgs; } tk_pc = {
+                    prefix, tail_start, ncols, k, prefix_wgs
+                };
+                ggml_pipeline_request_descriptor_sets(ctx, xe_tk, 1);
+                ggml_vk_dispatch_pipeline(ctx, subctx, xe_tk, { src_buf, tmp_buf }, tk_pc, { total_wgs, 1, 1 });
+                ggml_vk_sync_buffers(ctx, subctx);
+                num_elements = num_dst_elements;
+                dbl_buf_index = 0;
+                done_one_iter = true;
+            }
         }
     }]=])
 xe_edit([=[        auto const &add_pattern_alloc_deps = [&](const std::initializer_list<ggml_op> &pattern, int last_node) {

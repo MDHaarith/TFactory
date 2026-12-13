@@ -60,6 +60,9 @@ struct XeContext : ggml_backend_vk_context {
     bool gdn_apply_silu = false;
     bool fused_ssm_gate = false;
     ggml_tensor* recurrent_copy = nullptr;
+    const ggml_tensor* draft_logits_tensor = nullptr;
+    const ggml_tensor* draft_logits_pad = nullptr;
+    uint32_t draft_prefix = 0;
 };
 
 bool xe_can_fuse_swiglu(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
@@ -98,6 +101,7 @@ bool xe_can_fuse_gdn_norm(ggml_backend_vk_context* ctx, const ggml_cgraph* graph
 bool xe_can_fuse_ssm_gate_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph,
                                 int idx_add, int idx_sig, int idx_sp, int idx_mul);
 bool xe_can_fuse_ssm_gate(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
+bool xe_can_fuse_gdn_cpy_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int idx_gdn, int idx_cpy);
 bool xe_match_recurrent(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
 void xe_dispatch_recurrent(ggml_backend_vk_context* ctx, vk_context& subctx, ggml_tensor* node, ggml_tensor* last);
 
@@ -113,6 +117,8 @@ extern const uint32_t xe_gdn_shader[];
 extern const size_t xe_gdn_shader_size;
 extern const uint32_t xe_gdn_conv_silu_shader[];
 extern const size_t xe_gdn_conv_silu_shader_size;
+extern const uint32_t xe_topk_shortlist_shader[];
+extern const size_t xe_topk_shortlist_shader_size;
 
 struct vk_xe_l2_norm_pc {
     uint32_t ne1;

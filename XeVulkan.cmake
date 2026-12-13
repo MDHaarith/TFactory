@@ -5,7 +5,7 @@ set(vk_src "${LLAMA_DIR}/ggml/src/ggml-vulkan")
 set(vk_build "${LLAMA_DIR}/build/ggml/src/ggml-vulkan")
 set(vk_objects "${vk_build}/CMakeFiles/ggml-vulkan.dir")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${vk_src}/ggml-vulkan.cpp" "${vk_objects}/flags.make")
+    "${vk_src}/ggml-vulkan.cpp" "${vk_objects}/flags.make" "${CMAKE_CURRENT_SOURCE_DIR}/xe_decode.cmake")
 file(READ "${vk_src}/ggml-vulkan.cpp" backend)
 set(upstream "if (m <= 8192 && k >= 1024) {")
 string(FIND "${backend}" "${upstream}" position)
@@ -36,7 +36,7 @@ if(NOT companions OR NOT definitions)
     message(FATAL_ERROR "Build llama.cpp b13156 with Unix Makefiles and GGML_VULKAN=ON first")
 endif()
 find_program(GLSLC glslc REQUIRED)
-foreach(kernel xe_q8 xe_swiglu xe_qkv xe_rms_q8 xe_fa_decode xe_fa_reduce xe_l2_norm xe_gdn_norm_q8 xe_sigmoid_mul_q8 xe_ssm_gate xe_gdn xe_gdn_conv_silu)
+foreach(kernel xe_q8 xe_swiglu xe_qkv xe_rms_q8 xe_fa_decode xe_fa_reduce xe_l2_norm xe_gdn_norm_q8 xe_sigmoid_mul_q8 xe_ssm_gate xe_gdn xe_gdn_conv_silu xe_topk_shortlist)
     set(shader "${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp")
     add_custom_command(OUTPUT ${kernel}.inc
         COMMAND "${GLSLC}" -O --target-env=vulkan1.2 -mfmt=num
@@ -45,7 +45,7 @@ foreach(kernel xe_q8 xe_swiglu xe_qkv xe_rms_q8 xe_fa_decode xe_fa_reduce xe_l2_
 endforeach()
 add_library(xe_vulkan SHARED "${CMAKE_CURRENT_BINARY_DIR}/xe-vulkan.cpp" ${companions}
     xe_decode.cpp xe_q8.inc xe_swiglu.inc xe_qkv.inc xe_rms_q8.inc xe_fa_decode.inc xe_fa_reduce.inc
-    xe_l2_norm.inc xe_gdn_norm_q8.inc xe_sigmoid_mul_q8.inc xe_ssm_gate.inc xe_gdn.inc xe_gdn_conv_silu.inc)
+    xe_l2_norm.inc xe_gdn_norm_q8.inc xe_sigmoid_mul_q8.inc xe_ssm_gate.inc xe_gdn.inc xe_gdn_conv_silu.inc xe_topk_shortlist.inc)
 target_include_directories(xe_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(xe_vulkan PROPERTIES OUTPUT_NAME ggml-vulkan SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/xe" CXX_VISIBILITY_PRESET hidden

@@ -310,3 +310,11 @@ Multi-column verify fusions (`MUL_MAT_ADD` for `n = 2..4`, `XE_GDN_NORM` on all 
 | 16384 draft, three proposals, `top_k=16` before `penalties` (`repeat=1.1`, `presence=0.4`), temperature 0 | 512 | 48.08 | 174.52 | 323/564 | — |
 | 16384 draft, two proposals, `top_k=16` before `penalties` (`repeat=1.1`, `presence=0.4`), `temp=0.7`, `top_p=0.8` | 512 | 54.53 | 180.41 | 313/395 | — |
 | 16384 draft, two proposals, `top_k=16` before `penalties` (`repeat=1.1`, `presence=0.4`), temp 0, thinking on | 1536 | 28.46 | 179.77 | 755/1558 | — |
+
+GDN replay fusion (`XE_GDN_STATE` with `graph_optimize` pull eliminating 18 MiB state copies across all 18 layers), `xe_topk_shortlist` (`17`-workgroup draft shortlist `TOP_K`), `Q8_1` `sum_q * d` fix, `n = 1..8` multi-column verification support, and updated default `--spec-draft-n-max 3` for `--draft-vocab 16384` (all 8 CTests passed in 32.42 s; CLI `n_draft = 2/3/4/5` single-turn sweep at `temp=0`, 512 tokens, thinking off: `54.7 / 55.4 / 51.3 / 48.0 tok/s`):
+
+| Configuration | Generated | Decode tok/s | Prompt tok/s | Draft accepted | Mean GPU MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HTTP, 16384 draft, three proposals, `temp=0`, `samplers=temperature`, thinking off | 512 | 59.20 | 95.62 | 353/471 | — |
+| HTTP, 16384 draft, three proposals, default chat (`temp=0.7`, `top_k=16;top_p=0.8;min_p;penalties;temperature`), thinking off | 512 | 58.00 | 91.24 | 341/509 | — |
+| HTTP, 16384 draft, three proposals, default chat (`reasoning_budget_tokens=768`), thinking on | 1536 | 41.11 | — | 898/1909 | — |

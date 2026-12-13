@@ -457,7 +457,7 @@ void run(const Options& opt) {
             for (const auto& v : vals) args.push_back(v);
         };
         addDefault({"-m", "--model"}, {"-m", modelPath});
-        if (draftPrefix) addDefault({"--spec-draft-n-max"}, {"--spec-draft-n-max", "2"});
+        if (draftPrefix) addDefault({"--spec-draft-n-max"}, {"--spec-draft-n-max", "3"});
         addDefault({"-ngl", "--gpu-layers"}, {"-ngl", "99"});
         addDefault({"-fa", "--flash-attn"}, {"-fa", "on"});
         addDefault({"-c", "--ctx-size"}, {"-c", std::to_string(minContext)});

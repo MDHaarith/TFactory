@@ -57,18 +57,17 @@ void main() {
     if ((p.flags & 4u) != 0u) {
         float amax = max(max(abs(out_a.x), abs(out_a.y)), max(abs(out_a.z), abs(out_a.w)));
         amax = max(amax, max(max(abs(out_b.x), abs(out_b.y)), max(abs(out_b.z), abs(out_b.w))));
-        float sum_v = (out_a.x + out_a.y + out_a.z + out_a.w) +
-                      (out_b.x + out_b.y + out_b.z + out_b.w);
-
-        amax  = max(amax, subgroupShuffleXor(amax, 1u));
-        amax  = max(amax, subgroupShuffleXor(amax, 2u));
-        sum_v += subgroupShuffleXor(sum_v, 1u);
-        sum_v += subgroupShuffleXor(sum_v, 2u);
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
 
         const float d = amax / 127.0;
         const float dinv = (d != 0.0) ? (1.0 / d) : 0.0;
         const ivec4 qa = ivec4(round(out_a * dinv));
         const ivec4 qb = ivec4(round(out_b * dinv));
+        const ivec4 qs = qa + qb;
+        float sum_q = float(qs.x + qs.y + qs.z + qs.w);
+        sum_q += subgroupShuffleXor(sum_q, 1u);
+        sum_q += subgroupShuffleXor(sum_q, 2u);
 
         const uint blk = lane >> 2u;
         const uint sub = lane & 3u;
@@ -80,7 +79,7 @@ void main() {
             (uint(qb.x) & 0xffu) | ((uint(qb.y) & 0xffu) << 8u) |
             ((uint(qb.z) & 0xffu) << 16u) | ((uint(qb.w) & 0xffu) << 24u);
         if (sub == 0u) {
-            data_q8[x4_u + blk] = packHalf2x16(vec2(d, sum_v * d));
+            data_q8[x4_u + blk] = packHalf2x16(vec2(d, sum_q * d));
         }
     }
 }
