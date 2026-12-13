@@ -281,7 +281,7 @@ xe_edit([=[    vk_subbuffer d_F0 = d_D;
     vk_subbuffer d_F1 = d_D;
     if (xe_glu) {
         d_X = xe_interleaved_weights(ctx, cgraph->nodes[node_idx + 2]);
-        if ((ne01 % 32u) == 0u) {
+        if ((ne01 % 128u) == 0u && ((ne01 >> 7u) * 144u * ne11) <= XE_ACT_SLOT_BYTES) {
             vk_subbuffer act_out = xe_act_acquire(ctx, cgraph->nodes[node_idx + 2], src1);
             if (act_out.buffer) {
                 d_F0 = act_out;
@@ -463,7 +463,9 @@ xe_edit([=[        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph
             graph->nodes[first_unused]->src[0] &&
             graph->nodes[first_unused]->src[0]->ne[0] == 128 &&
             graph->nodes[first_unused]->src[0]->ne[1] == 16 &&
-            graph->nodes[first_unused]->src[0]->ne[2] == 1) {
+            graph->nodes[first_unused]->src[0]->ne[2] >= 1 &&
+            graph->nodes[first_unused]->src[0]->ne[2] <= 4 &&
+            graph->nodes[first_unused]->src[0]->ne[3] == 1) {
             int non_empty[4] = { first_unused, -1, -1, -1 };
             int ne_cnt = 1;
             int empties[8];
@@ -631,13 +633,26 @@ xe_edit([=[                match_pattern(hc_post_sigmoid_gate_pattern, j)) {]=]
                     xe_can_fuse_ssm_gate_nodes(ctx, graph, j, j + 1, j + 2, j + 3)) ||
                 (xe_supported(ctx->device) && !std::getenv("TF_NO_FUSION") &&
                     ((graph->nodes[j]->op == GGML_OP_RMS_NORM && graph->nodes[j]->src[0] && graph->nodes[j]->src[0]->ne[0] == 128) ||
-                     (graph->nodes[j]->op == GGML_OP_ADD && ggml_nelements(graph->nodes[j]) == 16) ||
+                     (graph->nodes[j]->op == GGML_OP_ADD && graph->nodes[j]->ne[0] == 16 && graph->nodes[j]->ne[1] <= 4 && graph->nodes[j]->ne[2] == 1) ||
                      (graph->nodes[j]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SIGMOID &&
                       graph->nodes[j]->ne[0] == 1 && graph->nodes[j]->ne[1] == 16 &&
-                      graph->nodes[j]->ne[2] == 1 && graph->nodes[j]->ne[3] == 1) ||
+                      graph->nodes[j]->ne[2] <= 4 && graph->nodes[j]->ne[3] == 1) ||
                      (graph->nodes[j]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SILU &&
                       graph->nodes[j]->ne[0] == 128 && graph->nodes[j]->ne[1] == 16 &&
-                      graph->nodes[j]->ne[2] == 1 && graph->nodes[j]->ne[3] == 1)))) {]=])
+                      graph->nodes[j]->ne[2] <= 4 && graph->nodes[j]->ne[3] == 1)))) {]=])
+xe_edit([=[        // mat-vec only
+        if (ggml_nrows(mul) != 1) {
+            return false;
+        }]=]
+[=[        // mat-vec only (or multi-column packed Xe verify kernels)
+        const ggml_tensor * base_mm = cgraph->nodes[node_idx];
+        const bool xe_multi_add = base_mm->op == GGML_OP_MUL_MAT && ggml_is_contiguous(base_mm) &&
+            base_mm->src[2] == nullptr && get_misalign_bytes(ctx, base_mm) == 0 &&
+            get_misalign_bytes(ctx, base_mm->src[0]) == 0 && get_misalign_bytes(ctx, base_mm->src[1]) == 0 &&
+            xe_decode_matrix(const_cast<ggml_backend_vk_context*>(ctx), base_mm->src[0], base_mm->src[1]);
+        if (ggml_nrows(mul) != 1 && !xe_multi_add) {
+            return false;
+        }]=])
 xe_edit([=[    case GGML_OP_ADD:
         if (ctx->num_additional_fused_ops) {]=]
 [=[    case GGML_OP_ADD:
@@ -680,7 +695,7 @@ xe_edit([=[    const bool norepeat = ggml_are_same_shape(src0, src1);
     if (xe_supported(ctx->device) && !std::getenv("TF_NO_FUSION") &&
         oi == 1 && !op_on_b && norepeat &&
         src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
-        ggml_nelements(mul) == 2048 && mul->ne[0] % 128 == 0 &&
+        mul->ne[0] == 2048 && mul->ne[1] >= 1 && mul->ne[1] <= 4 && mul->ne[2] == 1 && mul->ne[3] == 1 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(mul) &&
         ((src0->view_offs | src1->view_offs | mul->view_offs) % ctx->device->properties.limits.minStorageBufferOffsetAlignment) == 0) {
         vk_pipeline xe_p = ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_LARGE][GGML_TYPE_Q8_1][1];

@@ -301,3 +301,12 @@ Coding HTTP prompt (59 tokens, single HTML Three.js task, temperature 0, one slo
 | 16384 draft, three proposals | 512 | 50.15 | 179.22 | 343/501 | 917 |
 | 16384 draft, two proposals | 1024 | 40.46 | 178.45 | 601/843 | 833 |
 | 16384 draft, three proposals | 1024 | 38.89 | 167.50 | 687/1002 | 697 |
+
+Multi-column verify fusions (`MUL_MAT_ADD` for `n = 2..4`, `XE_GDN_NORM` on all 18 recurrent layers, `SIGMOID_MUL` for `n = 2..4`) + `top_k` ordered before `penalties` (`--samplers "top_k;...;penalties;temperature"` to avoid 248,320-entry CPU hash scans and break the `temp = 0` `baseMat39..62` repetition loop, same coding HTTP prompt, thinking off unless noted):
+
+| Configuration | Generated | Decode tok/s | Prompt tok/s | Draft accepted | Mean GPU MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16384 draft, three proposals, temperature 0, temperature sampler only | 512 | 56.06 | 181.91 | 349/483 | — |
+| 16384 draft, three proposals, `top_k=16` before `penalties` (`repeat=1.1`, `presence=0.4`), temperature 0 | 512 | 48.08 | 174.52 | 323/564 | — |
+| 16384 draft, two proposals, `top_k=16` before `penalties` (`repeat=1.1`, `presence=0.4`), `temp=0.7`, `top_p=0.8` | 512 | 54.53 | 180.41 | 313/395 | — |
+| 16384 draft, two proposals, `top_k=16` before `penalties` (`repeat=1.1`, `presence=0.4`), temp 0, thinking on | 1536 | 28.46 | 179.77 | 755/1558 | — |

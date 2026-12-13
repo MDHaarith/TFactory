@@ -472,7 +472,12 @@ void run(const Options& opt) {
         addDefault({"-rea", "--reasoning"}, {"--reasoning", "auto"});
         addDefault({"--temp"}, {"--temp", "0.7"});
         addDefault({"--top-p"}, {"--top-p", "0.8"});
-        addDefault({"--top-k"}, {"--top-k", "20"});
+        addDefault({"--top-k"}, {"--top-k", "16"});
+        addDefault({"--repeat-penalty"}, {"--repeat-penalty", "1.1"});
+        addDefault({"--presence-penalty"}, {"--presence-penalty", "0.4"});
+        if (!stock) {
+            addDefault({"--samplers"}, {"--samplers", "top_k;top_p;min_p;penalties;temperature"});
+        }
         if (serve) {
             addDefault({"-np", "--parallel"}, {"-np", "1"});
             addDefault({"-kvu", "--kv-unified", "-no-kvu", "--no-kv-unified"}, {"-kvu"});
