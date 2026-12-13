@@ -61,7 +61,7 @@ Options parse(int argc, char** argv) {
                          "  chat   launch interactive chat (default when run with no arguments on a terminal)\n"
                          "--kv auto|f16|mixed|q8 selects KV format (allocates >= 10K / 10240 up to 32K).\n"
                          "--metrics writes phase summaries and timestamped sensor readings to a new JSON file.\n"
-                         "Qwen3-0.6B Q8_0 by default. Use - for stdin. --stock selects stock llama.cpp.\n";
+                         "Qwen3-0.6B or Qwen3.5-0.8B Q8_0 GGUF. Use - for stdin. --stock selects stock llama.cpp.\n";
             std::exit(0);
         } else if (arg == "-") {
             opt.prompts.emplace_back(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
@@ -86,15 +86,15 @@ ggml_backend_dev_t iris() {
     throw std::runtime_error("Iris Xe unavailable in llama.cpp Vulkan backend");
 }
 
-Model load(const std::string& path, ggml_backend_dev_t device) {
+Model load(const std::string& path, ggml_backend_dev_t device, int expectedVocab) {
     auto params = llama_model_default_params();
     ggml_backend_dev_t devices[] = {device, nullptr};
     params.devices = devices;
     params.n_gpu_layers = device ? 99 : 0;
     Model model(llama_model_load_from_file(path.c_str(), params), llama_model_free);
-    if (!model || llama_vocab_n_tokens(llama_model_get_vocab(model.get())) != vocabSize ||
+    if (!model || llama_vocab_n_tokens(llama_model_get_vocab(model.get())) != expectedVocab ||
         llama_model_n_ctx_train(model.get()) < maxContext)
-        throw std::runtime_error("Expected Qwen3-0.6B with 32K context support");
+        throw std::runtime_error("Expected supported Qwen3/Qwen3.5 model with 32K context support");
     return model;
 }
 
@@ -123,9 +123,10 @@ Context makeContext(llama_model* model, int capacity, bool cpu, int sequences = 
 
 // Reduce the original scores directly. A second pass finds the first matching
 // index so ties resolve in vocabulary order, as in llama.cpp's greedy sampler.
-llama_token greedy(const float* scores) {
-    static_assert(vocabSize % 32 == 0);
-    // Independent accumulators avoid a 19,000-instruction dependency chain.
+llama_token greedy(const float* scores, int vocabSize) {
+    if (vocabSize <= 0 || vocabSize % 32 != 0)
+        throw std::runtime_error("Unsupported vocabulary size");
+    // Independent accumulators avoid a large loop-carried dependency chain.
     __m256 a = _mm256_loadu_ps(scores);
     __m256 b = _mm256_loadu_ps(scores+8);
     __m256 c = _mm256_loadu_ps(scores+16);
@@ -163,8 +164,8 @@ struct Request {
     llama_token next = LLAMA_TOKEN_NULL;
 };
 
-void checkReference(const Options& opt, const Request& request, const float* scores) {
-    auto reference = load(opt.path, nullptr);
+void checkReference(const Options& opt, const Weights& weights, const Request& request, const float* scores) {
+    auto reference = load(opt.path, nullptr, weights.vocabSize);
     auto cpu = makeContext(reference.get(), std::max(512, int(request.prompt.size())), true);
     TokenBatch batch(cpu.get());
     for (size_t i = 0; i < request.prompt.size(); ++i) {
@@ -172,8 +173,8 @@ void checkReference(const Options& opt, const Request& request, const float* sco
         batch.add(0, request.prompt[i], i, i+1 == request.prompt.size());
     }
     batch.submit();
-    checkLogits(logits(cpu.get()), {scores, vocabSize});
-    if (greedy(scores) != std::max_element(scores, scores+vocabSize) - scores)
+    checkLogits(logits(cpu.get()), {scores, static_cast<size_t>(weights.vocabSize)});
+    if (greedy(scores, weights.vocabSize) != std::max_element(scores, scores + weights.vocabSize) - scores)
         throw std::runtime_error("AVX2 token selection disagrees with reference");
 }
 
@@ -181,7 +182,7 @@ void run(const Options& opt) {
     const auto launch = Clock::now();
     Weights weights(opt.path);
     auto device = iris();
-    auto model = load(opt.path, device);
+    auto model = load(opt.path, device, weights.vocabSize);
     auto vocab = llama_model_get_vocab(model.get());
     std::vector<Request> requests(opt.prompts.size());
     size_t promptSize = 0;
@@ -198,14 +199,15 @@ void run(const Options& opt) {
     int capacity = opt.stock ? maxContext : int(std::max<size_t>(minContext, (budget + 255) / 256 * 256));
     std::string kv = opt.kv;
     if (kv == "auto") {
-        if (opt.stock || !weights.isQ8) kv = "mixed";
+        if (weights.isQwen35) kv = "f16";
+        else if (opt.stock || !weights.isQ8) kv = "mixed";
         else kv = budget <= 512 ? "f16" : "q8";
     }
     auto key = kv == "q8" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
     auto value = kv == "f16" ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
     auto ctx = makeContext(model.get(), capacity, false, requests.size(), key, value);
     auto allocated = llama_n_ctx_seq(ctx.get());
-    double kvMiB = double(allocated)*layers*(ggml_row_size(key,width)+ggml_row_size(value,width))/1048576;
+    double kvMiB = double(allocated)*weights.kvLayers*(ggml_row_size(key,weights.kvWidth)+ggml_row_size(value,weights.kvWidth))/1048576;
     TokenBatch batch(ctx.get());
     Sampler sampler(nullptr, llama_sampler_free);
     if (opt.stock) {
@@ -214,6 +216,7 @@ void run(const Options& opt) {
     }
     std::cerr << ggml_backend_dev_description(device) << " | llama.cpp "
               << (opt.stock ? "stock" : "optimized") << (weights.isQ8 ? " Q8_0" : " Q4_0")
+              << " | " << weights.arch
               << " | KV " << ggml_type_name(key) << "/" << ggml_type_name(value) << " " << kvMiB << " MiB"
               << " | context " << allocated << " allocated / " << maxContext << " max | prompts " << requests.size() << '\n';
     // Collect completed outputs before the next submission replaces the logits.
@@ -223,7 +226,7 @@ void run(const Options& opt) {
             int index = request.outputIndex;
             if (index < 0) continue;
             if (opt.stock) request.next = llama_sampler_sample(sampler.get(), ctx.get(), index);
-            else request.next = greedy(logits(ctx.get(), index));
+            else request.next = greedy(logits(ctx.get(), index), weights.vocabSize);
             request.outputIndex = -1;
         }
     };
@@ -253,7 +256,7 @@ void run(const Options& opt) {
     std::vector<float> promptScores, decodeScores;
     if (opt.check) {
         auto scores = logits(ctx.get());
-        promptScores.assign(scores,scores+vocabSize);
+        promptScores.assign(scores, scores + weights.vocabSize);
     }
 
     const llama_token firstToken = requests.front().next;
@@ -284,18 +287,18 @@ void run(const Options& opt) {
             firstStep = std::chrono::duration<double>(now-start).count();
             if (opt.check) {
                 auto scores = logits(ctx.get());
-                decodeScores.assign(scores,scores+vocabSize);
+                decodeScores.assign(scores, scores + weights.vocabSize);
             }
         }
     }
     double elapsed = std::chrono::duration<double>(Clock::now()-start).count();
     telemetry.stop();
     if (opt.check) {
-        checkReference(opt, requests.front(), promptScores.data());
+        checkReference(opt, weights, requests.front(), promptScores.data());
         if (!decodeScores.empty()) {
             auto extended = requests.front();
             extended.prompt.push_back(firstToken);
-            checkReference(opt, extended, decodeScores.data());
+            checkReference(opt, weights, extended, decodeScores.data());
         }
     }
     if (requests.size() > 1) {
@@ -339,7 +342,20 @@ void run(const Options& opt) {
     };
 
     const char* home = std::getenv("HOME");
-    const std::string modelPath = std::string(home ? home : ".") + "/models/Qwen3-0.6B-Q8_0.gguf";
+    std::string modelPath = std::string(home ? home : ".") + "/models/Qwen3-0.6B-Q8_0.gguf";
+    for (size_t i = 0; i + 1 < userArgs.size(); ++i) {
+        if (userArgs[i] == "-m" || userArgs[i] == "--model") {
+            modelPath = userArgs[i + 1];
+        }
+    }
+    bool qwen35 = false;
+    try {
+        if (std::filesystem::exists(modelPath)) {
+            qwen35 = Weights(modelPath).isQwen35;
+        }
+    } catch (...) {
+    }
+    const char* defaultKv = qwen35 ? "f16" : "q8_0";
     const std::string binPath = std::string(TF_LLAMA_BIN_DIR) + "/" + (serve ? "llama-server" : "llama-cli");
 
     std::vector<std::string> args = {binPath};
@@ -354,8 +370,8 @@ void run(const Options& opt) {
         addDefault({"-c", "--ctx-size"}, {"-c", std::to_string(minContext)});
         addDefault({"-t", "--threads"}, {"-t", "1"});
         addDefault({"-tb", "--threads-batch"}, {"-tb", "4"});
-        addDefault({"-ctk", "--cache-type-k"}, {"-ctk", "q8_0"});
-        addDefault({"-ctv", "--cache-type-v"}, {"-ctv", "q8_0"});
+        addDefault({"-ctk", "--cache-type-k"}, {"-ctk", defaultKv});
+        addDefault({"-ctv", "--cache-type-v"}, {"-ctv", defaultKv});
         addDefault({"-rea", "--reasoning"}, {"--reasoning", "off"});
         addDefault({"--temp"}, {"--temp", "0.7"});
         addDefault({"--top-p"}, {"--top-p", "0.8"});

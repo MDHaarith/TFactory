@@ -149,3 +149,60 @@ Clean `Release` build after removing the legacy standalone prototype and unused 
   - `tfactory chat --help` verified clean exit (`0`).
   - `tfactory serve --port 18090` verified `build/xe/libggml-vulkan.so.1` loaded in `/proc/<pid>/maps`, `n_slots = 1, n_ctx_slot = 10240, kv_unified = 'true'`.
   - HTTP `/v1/chat/completions` (`95` generated tokens on `"Explain gravity"`): **`131.15 tok/s`** prompt eval and **`37.09 tok/s`** decode under warm test sequence (`40.36 tok/s` measured earlier on `-np 1 -t 1 -tb 4` from cool start).
+
+---
+
+## 7. Phase 6: `Qwen3.5-0.8B` (`qwen35`) Hybrid Gated DeltaNet + CPU/GPU Batching
+
+**Second Target Model:** `Qwen3.5-0.8B` (`784.52 MiB`, `772.85M` params, `qwen35` architecture: `1,024` hidden, `3,584` FFN, `24` main layers = `18` Gated DeltaNet linear-attention layers + `6` full-attention layers [`8` Q heads / `2` KV heads, `256` head dim], `248,320` tied vocab, `262,144` native context). Exported from local HF cache to `/home/mdhaarith/models/Qwen3.5-0.8B-Q8_0.gguf`.
+
+### A. KV Cache & Custom Shader Optimization (`llama-bench -p 128 -n 64`, `1` thread)
+
+| Variant | KV Format (`10K` MiB) | `pp128` (tok/s) | `tg64` (tok/s) | Speedup vs Stock |
+|---|---|---:|---:|---:|
+| Stock `llama.cpp` | `q8_0/q8_0` | 539.60 | 18.66 | baseline |
+| Existing `XeVulkan` (`pre-qwen35`) | `q8_0/q8_0` | 596.60 | 29.63 | +58.8% |
+| Existing `XeVulkan` (`pre-qwen35`) | `f16/f16` (120 MiB) | 677.47 | 30.68 | +64.4% |
+| `Qwen3.5` Fusions (`xe_l2_norm`, `xe_gdn_norm_q8` + `SILU`, `xe_sigmoid_mul_q8`, `xe_ssm_gate`) | `f16/f16` (120 MiB) | 578.87–695.90 | **33.27–34.67** | **+78.3% to +85.8%** |
+| Regression check (`Qwen3-0.6B`, final clean build) | `f16/f16` | **871.61 ± 109.81** | **43.20 ± 2.44** | — |
+
+- **`f16/f16` KV default on `qwen35`:** With only `6` full-attention layers (`512` KV width), `f16/f16` uses **`120 MiB`** at `10,240` tokens (`384 MiB` at `32K`) and eliminates Hadamard rotations + `q8_0` KV dequant (`+156 tok/s` prefill over `q8_0/q8_0`).
+- **Final `GGML_VK_PERF_LOGGER=1` decode profile (`26.11 ms` GPU step time):**
+  - `XE_L2_NORM` (`RMS_NORM(128,16) + SCALE`): `36/36` (`2.86 us` avg, `103.0 us` total vs `515 us` unfused).
+  - `XE_GDN_NORM` (`RMS_NORM(128,16) + MUL + SILU(z) + MUL + Q8_1_X4`): `18/18` (`4.88 us` avg, `87.8 us` total vs `~370 us` + `18` `SILU` + `18` `quantize_q8_1`).
+  - `XE_SSM_GATE` (`ADD + SIGMOID + SOFTPLUS + MUL`): `18/18` (`3.06 us` avg, `55.0 us` total vs `224.3 us` unfused).
+  - `SIGMOID_MUL` (`xe_sigmoid_mul_q8` emitting `Q8_1_X4`): `6/6` (`5.98 us` avg, `35.9 us` total).
+  - **0 `quantize_q8_1` dispatches**, `0 SILU_MUL`, `0 SOFTPLUS_MUL`, `0 SIGMOID`.
+  - Workgroup threshold `ne01 >= 8192` (`xe_q8_lmhead` `{8,1,1}` on `m=8192` `attn_qkv_gate` and `m=248320` LM head) beat `ne01 > 8192` (`34.06` vs `33.70 tok/s` `tg64`; `668.3` vs `613.0 tok/s` `pp128`).
+
+### B. `tfactory` End-to-End `Qwen3.5-0.8B` (`10K` Context vs `--stock`)
+
+| Run | Context / KV | Prefill | Decode Overall / Subseq | Token Gap (p50/p95/max) | Throttles | GPU Avg | RAM BW / Power |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `tfactory` Optimized (`128` tok) | 10,240 / `f16/f16` 120 MiB | 69.85 tok/s | **33.00 / 33.92 tok/s** | 29.5 / 30.6 / 31.2 ms | 51.7/s (258 ms) | 1,114 MHz | 31.13 GB/s / 20.4 W |
+| `tfactory --stock` (`128` tok) | 32,768 / `f16/f16` 384 MiB | 139.02 tok/s | 20.47 / 20.47 tok/s | 49.8 / 51.8 / 52.3 ms | 68.5/s (616 ms) | 909 MHz | 19.81 GB/s / 18.8 W |
+| `Qwen3-0.6B` clean verify (`64` tok) | 10,240 / `f16/f16` 1,120 MiB | 67.02 tok/s | **38.43 / 40.50 tok/s** | 24.5 / 26.5 / 31.9 ms | 0.0/s (0 ms) | 961 MHz | — |
+
+### C. CPU + GPU & Multi-Prompt Batching Experiments (`Qwen3.5-0.8B Q8_0`)
+
+All CPU+GPU split configurations were benchmarked empirically against `100%` GPU execution and reverted when slower:
+
+1. **Layer / Embedding Split (`llama-bench`, 4 CPU threads):**
+   - `-ngl 99` (all GPU): `pp128 = 695.90 tok/s`, **`tg64 = 34.67 tok/s`**.
+   - `-ngl 24` (`token_embd` on CPU): `pp128 = 668.15 tok/s`, `tg64 = 33.03 tok/s`.
+   - `-ngl 0` (CPU only): `pp128 = 248.22 tok/s`, `pp512 = 443.59 tok/s`, `tg64 = 24.68 tok/s` (vs GPU `pp512 = 512.04 tok/s`).
+2. **Intra-Op Concurrent LM-Head Split (GPU + 4-Thread AVX-512 VNNI on `248320×1024`, `tfactory --tokens 128`):**
+   - Passing correctness check (`cosine 0.999744` prefill / `0.999594` decode), but waking 4 CPU cores for AVX-512 VNNI shared package power (`~19.7–20.5 W`) and DDR4 bandwidth with Iris Xe:
+   - `0%` CPU (`100%` GPU): **`32.58 tok/s`** (`33.44` subseq, `1,064 MHz` GPU avg, `43.3/s` throttles, `30.86 GB/s` BW; `llama-bench` `34.06 tok/s`).
+   - `5%` CPU + `95%` GPU: `31.78 tok/s` (`32.71` subseq, `920 MHz` GPU avg, `58.8/s` throttles, `30.74 GB/s` BW).
+   - `10%` CPU + `90%` GPU: `29.03 tok/s` (`29.88` subseq, `875 MHz` GPU avg, `69.9/s` throttles, `28.98 GB/s` BW; `llama-bench` `32.96 tok/s`).
+3. **Multi-Prompt Batching (`TokenBatch` on GPU vs Concurrent GPU+CPU Prompt Split):**
+   - GPU `TokenBatch` unified (`2` prompts × 64): **`39.79 tok/s` aggregate** (`115.0 tok/s` prefill, `20.68 GB/s` BW).
+   - GPU `TokenBatch` unified (`4` prompts × 64): **`55.12–61.16 tok/s` aggregate** (`190.1–191.2 tok/s` prefill, **`6.184 s` wall**, `886 MHz` GPU avg, `18.64 GB/s` BW, `68.4/s` throttles).
+   - Concurrent `3` GPU + `1` CPU (`llama-cli -ngl 0 -t 4`): **`7.583 s` wall** (`gpu_wall=6.838 s` @ `40.15 tok/s` + CPU `14.4 tok/s`, GPU dropped to `728 MHz`, throttles doubled to `133.8/s`, RAM BW rose to `25.79 GB/s` from duplicate weight reads).
+   - GPU `TokenBatch` unified (`8` prompts × 64): **`75.35 tok/s` aggregate** (`315.2 tok/s` prefill, `932 MHz` GPU avg, `15.36 GB/s` BW).
+
+### D. Final Clean Build Verification (`Release`)
+
+- **`ctest`:** **5/5 passed (`16.23 s` total)** — `xe_q8_decode` (`3.62 s`), `xe_logits` (`3.64 s`), `xe_independent_prompts` (`2.27 s`), `xe_qwen35_logits` (`4.42 s`, cosine `0.999744` / `0.999594`, CPU top `11751` / `248046`), `xe_qwen35_batch` (`2.27 s`).
+- **`tfactory serve --model ~/models/Qwen3.5-0.8B-Q8_0.gguf --port 18091`:** Verified `build/xe/libggml-vulkan.so.1` loaded, `n_slots = 1, n_ctx_slot = 10240, kv_unified = 'true'`, valid `/v1/chat/completions` (`"Paris"`), clean teardown.

@@ -51,6 +51,14 @@ struct XeContext : ggml_backend_vk_context {
     const ggml_tensor* act_tensors[2] = {};
     const ggml_tensor* act_just_wrote = nullptr;
     uint32_t act_write_slot = 0;
+
+    bool fused_l2_norm = false;
+    float l2_scale = 1.0f;
+    const ggml_tensor* gdn_norm_w = nullptr;
+    const ggml_tensor* gdn_norm_z = nullptr;
+    ggml_tensor* gdn_norm_dst = nullptr;
+    bool gdn_apply_silu = false;
+    bool fused_ssm_gate = false;
 };
 
 bool xe_can_fuse_swiglu(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
@@ -77,6 +85,44 @@ extern const uint32_t xe_fa_decode_shader[];
 extern const size_t xe_fa_decode_shader_size;
 extern const uint32_t xe_fa_reduce_shader[];
 extern const size_t xe_fa_reduce_shader_size;
+
+void xe_clear_step_fusions(ggml_backend_vk_context* ctx);
+bool xe_can_fuse_l2_norm(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
+bool xe_can_fuse_gdn_norm_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph,
+                                int idx_rms, int idx_m1, int idx_silu, int idx_m2,
+                                const ggml_tensor** out_w = nullptr,
+                                const ggml_tensor** out_z = nullptr,
+                                ggml_tensor** out_dst = nullptr);
+bool xe_can_fuse_gdn_norm(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
+bool xe_can_fuse_ssm_gate_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph,
+                                int idx_add, int idx_sig, int idx_sp, int idx_mul);
+bool xe_can_fuse_ssm_gate(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index);
+
+extern const uint32_t xe_l2_norm_shader[];
+extern const size_t xe_l2_norm_shader_size;
+extern const uint32_t xe_gdn_norm_q8_shader[];
+extern const size_t xe_gdn_norm_q8_shader_size;
+extern const uint32_t xe_sigmoid_mul_q8_shader[];
+extern const size_t xe_sigmoid_mul_q8_shader_size;
+extern const uint32_t xe_ssm_gate_shader[];
+extern const size_t xe_ssm_gate_shader_size;
+
+struct vk_xe_l2_norm_pc {
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t ne3;
+    uint32_t n_rows;
+    uint32_t s_nb1;
+    uint32_t s_nb2;
+    uint32_t s_nb3;
+    uint32_t d_nb1;
+    uint32_t d_nb2;
+    uint32_t d_nb3;
+    float eps;
+    float scale;
+    uint32_t s_off;
+    uint32_t d_off;
+};
 
 struct vk_xe_fa_decode_pc {
     uint32_t kv;

@@ -41,3 +41,16 @@ add_test(NAME xe_independent_prompts COMMAND tfactory --tokens 12
 set_tests_properties(xe_independent_prompts PROPERTIES
     PASS_REGULAR_EXPRESSION "\\[1\\] Paris.*\\[2\\] .+.*\\[3\\] Tokyo"
     FAIL_REGULAR_EXPRESSION "tfactory:")
+if(EXISTS "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf")
+    add_test(NAME xe_qwen35_logits COMMAND tfactory --model "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf" --check --tokens 8
+        "What is the capital of France? Answer in one word.")
+    set_tests_properties(xe_qwen35_logits PROPERTIES
+        PASS_REGULAR_EXPRESSION "ParisLogit cosine .*CPU top 11751 \\| Xe top 11751.*Logit cosine .*CPU top 248046 \\| Xe top 248046"
+        FAIL_REGULAR_EXPRESSION "Logit check failed;tfactory:")
+    add_test(NAME xe_qwen35_batch COMMAND tfactory --model "$ENV{HOME}/models/Qwen3.5-0.8B-Q8_0.gguf" --tokens 12
+        "What is the capital of France? Answer in one word."
+        "What is the capital of Japan? Answer in one word.")
+    set_tests_properties(xe_qwen35_batch PROPERTIES
+        PASS_REGULAR_EXPRESSION "\\[1\\] .*Paris.*\\[2\\] .*Tokyo"
+        FAIL_REGULAR_EXPRESSION "tfactory:")
+endif()

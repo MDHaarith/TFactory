@@ -37,6 +37,26 @@ const uint32_t xe_fa_reduce_shader[] = {
 };
 const size_t xe_fa_reduce_shader_size = sizeof(xe_fa_reduce_shader);
 
+const uint32_t xe_l2_norm_shader[] = {
+#include "xe_l2_norm.inc"
+};
+const size_t xe_l2_norm_shader_size = sizeof(xe_l2_norm_shader);
+
+const uint32_t xe_gdn_norm_q8_shader[] = {
+#include "xe_gdn_norm_q8.inc"
+};
+const size_t xe_gdn_norm_q8_shader_size = sizeof(xe_gdn_norm_q8_shader);
+
+const uint32_t xe_sigmoid_mul_q8_shader[] = {
+#include "xe_sigmoid_mul_q8.inc"
+};
+const size_t xe_sigmoid_mul_q8_shader_size = sizeof(xe_sigmoid_mul_q8_shader);
+
+const uint32_t xe_ssm_gate_shader[] = {
+#include "xe_ssm_gate.inc"
+};
+const size_t xe_ssm_gate_shader_size = sizeof(xe_ssm_gate_shader);
+
 uint32_t xe_rows() {
     return 2;
 }
@@ -92,6 +112,162 @@ static bool xe_swiglu_weights_match(ggml_backend_vk_context* ctx, const ggml_cgr
         return false;
     gateWeight = gate->src[0];
     upWeight = up->src[0];
+    return true;
+}
+
+void xe_clear_step_fusions(ggml_backend_vk_context* ctx) {
+    auto& xe = *static_cast<XeContext*>(ctx);
+    xe.fused_l2_norm = false;
+    xe.l2_scale = 1.0f;
+    xe.gdn_norm_w = nullptr;
+    xe.gdn_norm_z = nullptr;
+    xe.gdn_norm_dst = nullptr;
+    xe.gdn_apply_silu = false;
+    xe.fused_ssm_gate = false;
+}
+
+bool xe_can_fuse_l2_norm(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index) {
+    if (!ctx || index + 1 >= graph->n_nodes || ctx->do_add_rms_partials ||
+        !xe_supported(ctx->device) || std::getenv("TF_NO_FUSION"))
+        return false;
+    const auto* rms = graph->nodes[index];
+    const auto* sc  = graph->nodes[index + 1];
+    if (rms->op != GGML_OP_RMS_NORM || sc->op != GGML_OP_SCALE || sc->src[0] != rms)
+        return false;
+    if (ggml_node_get_use_count(graph, index) != 1)
+        return false;
+    const auto* src0 = rms->src[0];
+    if (!src0 || src0->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || src0->ne[0] != 128)
+        return false;
+    if (src0->nb[0] != sizeof(float) || sc->nb[0] != sizeof(float))
+        return false;
+    if ((src0->nb[1] % 16) || (src0->nb[2] % 16) || (src0->nb[3] % 16) ||
+        (sc->nb[1] % 16) || (sc->nb[2] % 16) || (sc->nb[3] % 16) ||
+        (src0->view_offs % 16) || (sc->view_offs % 16))
+        return false;
+    if (ggml_get_op_params_f32(sc, 1) != 0.0f)
+        return false;
+    auto& xe = *static_cast<XeContext*>(ctx);
+    xe.fused_l2_norm = true;
+    xe.l2_scale = ggml_get_op_params_f32(sc, 0);
+    return true;
+}
+
+bool xe_can_fuse_gdn_norm_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph,
+                                int idx_rms, int idx_m1, int idx_silu, int idx_m2,
+                                const ggml_tensor** out_w,
+                                const ggml_tensor** out_z,
+                                ggml_tensor** out_dst) {
+    if (!ctx || idx_rms < 0 || idx_m1 < 0 || idx_m2 < 0 ||
+        idx_rms >= graph->n_nodes || idx_m1 >= graph->n_nodes || idx_m2 >= graph->n_nodes ||
+        idx_silu >= graph->n_nodes || ctx->do_add_rms_partials ||
+        !xe_supported(ctx->device) || std::getenv("TF_NO_FUSION"))
+        return false;
+    const auto* rms  = graph->nodes[idx_rms];
+    const auto* m1   = graph->nodes[idx_m1];
+    const auto* silu = (idx_silu >= 0) ? graph->nodes[idx_silu] : nullptr;
+    auto* m2         = graph->nodes[idx_m2];
+    if (rms->op != GGML_OP_RMS_NORM || m1->op != GGML_OP_MUL || m2->op != GGML_OP_MUL)
+        return false;
+    if (m1->src[0] != rms && m1->src[1] != rms)
+        return false;
+    if (ggml_node_get_use_count(graph, idx_rms) != 1 || ggml_node_get_use_count(graph, idx_m1) != 1)
+        return false;
+    if (silu) {
+        if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU)
+            return false;
+        if (ggml_node_get_use_count(graph, idx_silu) != 1)
+            return false;
+        if (!((m2->src[0] == m1 && m2->src[1] == silu) || (m2->src[0] == silu && m2->src[1] == m1)))
+            return false;
+    } else if (m2->src[0] != m1 && m2->src[1] != m1) {
+        return false;
+    }
+    const auto* src0 = rms->src[0];
+    if (!src0 || src0->type != GGML_TYPE_F32 || m2->type != GGML_TYPE_F32 ||
+        src0->ne[0] != 128 || src0->ne[1] != 16 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(m2) || !ggml_are_same_shape(src0, m2))
+        return false;
+    const auto* w = (m1->src[0] == rms) ? m1->src[1] : m1->src[0];
+    const auto* z = silu ? silu->src[0] : ((m2->src[0] == m1) ? m2->src[1] : m2->src[0]);
+    if (!w || !z || w->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32)
+        return false;
+    if (ggml_nelements(w) != 128 || w->ne[0] != 128 || !ggml_are_same_shape(src0, z))
+        return false;
+    if (!ggml_is_contiguous(w) || !ggml_is_contiguous(z))
+        return false;
+    if ((z->view_offs % 16) != 0)
+        return false;
+    const size_t align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    if ((src0->view_offs % align) || (w->view_offs % align) || (m2->view_offs % align))
+        return false;
+    if (out_w)   *out_w = w;
+    if (out_z)   *out_z = z;
+    if (out_dst) *out_dst = m2;
+    return true;
+}
+
+bool xe_can_fuse_gdn_norm(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index) {
+    const ggml_tensor* w = nullptr;
+    const ggml_tensor* z = nullptr;
+    ggml_tensor* dst = nullptr;
+    bool silu = false;
+    if (index + 3 < graph->n_nodes && graph->nodes[index + 2]->op == GGML_OP_UNARY &&
+        xe_can_fuse_gdn_norm_nodes(ctx, graph, index, index + 1, index + 2, index + 3, &w, &z, &dst)) {
+        silu = true;
+    } else if (index + 2 >= graph->n_nodes ||
+               !xe_can_fuse_gdn_norm_nodes(ctx, graph, index, index + 1, -1, index + 2, &w, &z, &dst)) {
+        return false;
+    }
+    auto& xe = *static_cast<XeContext*>(ctx);
+    xe.gdn_norm_w = w;
+    xe.gdn_norm_z = z;
+    xe.gdn_norm_dst = dst;
+    xe.gdn_apply_silu = silu;
+    return true;
+}
+
+bool xe_can_fuse_ssm_gate_nodes(ggml_backend_vk_context* ctx, const ggml_cgraph* graph,
+                                int idx_add, int idx_sig, int idx_sp, int idx_mul) {
+    if (!ctx || idx_add < 0 || idx_sig < 0 || idx_sp < 0 || idx_mul < 0 ||
+        idx_add >= graph->n_nodes || idx_sig >= graph->n_nodes ||
+        idx_sp >= graph->n_nodes || idx_mul >= graph->n_nodes ||
+        !xe_supported(ctx->device) || std::getenv("TF_NO_FUSION"))
+        return false;
+    const auto* add = graph->nodes[idx_add];
+    const auto* sig = graph->nodes[idx_sig];
+    const auto* sp  = graph->nodes[idx_sp];
+    const auto* mul = graph->nodes[idx_mul];
+    if (add->op != GGML_OP_ADD || sig->op != GGML_OP_UNARY || sp->op != GGML_OP_UNARY || mul->op != GGML_OP_MUL)
+        return false;
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+        ggml_get_unary_op(sp)  != GGML_UNARY_OP_SOFTPLUS ||
+        sp->src[0] != add || (mul->src[0] != sp && mul->src[1] != sp))
+        return false;
+    if (ggml_node_get_use_count(graph, idx_add) != 1 || ggml_node_get_use_count(graph, idx_sp) != 1)
+        return false;
+    const auto* alpha = add->src[0];
+    const auto* dt    = add->src[1];
+    const auto* beta  = sig->src[0];
+    const auto* a     = (mul->src[0] == sp) ? mul->src[1] : mul->src[0];
+    if (!alpha || !dt || !beta || !a)
+        return false;
+    auto is_vec16 = [](const ggml_tensor* t) {
+        return t->type == GGML_TYPE_F32 && ggml_nelements(t) == 16 && ggml_is_contiguous(t);
+    };
+    auto is_1x16 = [](const ggml_tensor* t) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == 1 && t->ne[1] == 16 &&
+               t->ne[2] == 1 && t->ne[3] == 1 && t->nb[0] == 4 && t->nb[1] == 4;
+    };
+    return is_vec16(alpha) && is_vec16(dt) && is_vec16(a) && is_vec16(mul) &&
+           is_1x16(beta) && is_1x16(sig);
+}
+
+bool xe_can_fuse_ssm_gate(ggml_backend_vk_context* ctx, const ggml_cgraph* graph, int index) {
+    if (index + 3 >= graph->n_nodes ||
+        !xe_can_fuse_ssm_gate_nodes(ctx, graph, index, index + 1, index + 2, index + 3))
+        return false;
+    static_cast<XeContext*>(ctx)->fused_ssm_gate = true;
     return true;
 }
 
@@ -588,6 +764,7 @@ void xe_act_step_end(ggml_backend_vk_context* ctx, const ggml_cgraph* cgraph, in
         }
     }
     xe.act_just_wrote = nullptr;
+    xe_clear_step_fusions(ctx);
 }
 
 static bool xe_ensure_act_buf(XeContext& xe) {

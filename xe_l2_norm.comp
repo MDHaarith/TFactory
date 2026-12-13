@@ -1,0 +1,48 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint ne1;
+    uint ne2;
+    uint ne3;
+    uint n_rows;
+    uint s_nb1;
+    uint s_nb2;
+    uint s_nb3;
+    uint d_nb1;
+    uint d_nb2;
+    uint d_nb3;
+    float eps;
+    float scale;
+    uint s_off;
+    uint d_off;
+} p;
+
+layout(binding = 0) readonly  buffer X { vec4 data_x[]; };
+layout(binding = 1) writeonly buffer D { vec4 data_d[]; };
+
+void main() {
+    const uint row  = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= p.n_rows) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint i1   = row % p.ne1;
+    const uint tmp  = row / p.ne1;
+    const uint i2   = tmp % p.ne2;
+    const uint i3   = tmp / p.ne2;
+
+    const uint sx = p.s_off + i1 * p.s_nb1 + i2 * p.s_nb2 + i3 * p.s_nb3 + lane * 2u;
+    const uint dx = p.d_off + i1 * p.d_nb1 + i2 * p.d_nb2 + i3 * p.d_nb3 + lane * 2u;
+
+    const vec4 a0 = data_x[sx + 0u];
+    const vec4 a1 = data_x[sx + 1u];
+
+    const float sum2 = subgroupAdd(dot(a0, a0) + dot(a1, a1));
+    const float mult = inversesqrt(sum2 * (1.0 / 128.0) + p.eps) * p.scale;
+
+    data_d[dx + 0u] = a0 * mult;
+    data_d[dx + 1u] = a1 * mult;
+}

@@ -58,12 +58,12 @@ void main() {
 
         if (p.emit_q8 != 0u) {
             const float amax = subgroupMax(max(abs(y0), abs(y1)));
-            const float sum_v = subgroupAdd(y0 + y1);
             const float d = amax / 127.0;
             const float dinv = (d != 0.0) ? (1.0 / d) : 0.0;
 
             const int q0 = int(round(y0 * dinv));
             const int q1 = int(round(y1 * dinv));
+            const float sum_q = subgroupAdd(float(q0 + q1));
 
             const int q0_1 = subgroupShuffleXor(q0, 1u);
             const int q0_2 = subgroupShuffleXor(q0, 2u);
@@ -82,7 +82,7 @@ void main() {
                     ((uint(q1_2) & 0xffu) << 16u) | ((uint(q1_3) & 0xffu) << 24u);
             }
             if (lane == 0u) {
-                data_q8[x4_u + b] = packHalf2x16(vec2(d, sum_v * d));
+                data_q8[x4_u + b] = packHalf2x16(vec2(d, sum_q * d));
             }
         }
     }
