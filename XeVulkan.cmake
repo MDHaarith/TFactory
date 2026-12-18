@@ -36,7 +36,7 @@ if(NOT companions OR NOT definitions)
     message(FATAL_ERROR "Build llama.cpp b13156 with Unix Makefiles and GGML_VULKAN=ON first")
 endif()
 find_program(GLSLC glslc REQUIRED)
-foreach(kernel xe_q8 xe_swiglu xe_qkv xe_rms_q8 xe_fa_decode xe_fa_reduce xe_l2_norm xe_gdn_norm_q8 xe_sigmoid_mul_q8 xe_ssm_gate xe_gdn xe_gdn_conv_silu xe_topk_shortlist)
+foreach(kernel xe_q8 xe_swiglu xe_qkv xe_rms_q8 xe_fa_decode xe_fa_reduce xe_l2_norm xe_gdn_norm_q8 xe_sigmoid_mul_q8 xe_ssm_gate xe_gdn xe_gdn_conv_silu xe_topk_shortlist xe_gdn_conv_silu_replay xe_fa_decode_256 xe_fa_reduce_256 xe_fa_prefill_256 xe_gdn_store xe_argmax xe_lm_topk xe_lm_topk_merge)
     set(shader "${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp")
     add_custom_command(OUTPUT ${kernel}.inc
         COMMAND "${GLSLC}" -O --target-env=vulkan1.2 -mfmt=num
@@ -45,7 +45,7 @@ foreach(kernel xe_q8 xe_swiglu xe_qkv xe_rms_q8 xe_fa_decode xe_fa_reduce xe_l2_
 endforeach()
 add_library(xe_vulkan SHARED "${CMAKE_CURRENT_BINARY_DIR}/xe-vulkan.cpp" ${companions}
     xe_decode.cpp xe_q8.inc xe_swiglu.inc xe_qkv.inc xe_rms_q8.inc xe_fa_decode.inc xe_fa_reduce.inc
-    xe_l2_norm.inc xe_gdn_norm_q8.inc xe_sigmoid_mul_q8.inc xe_ssm_gate.inc xe_gdn.inc xe_gdn_conv_silu.inc xe_topk_shortlist.inc)
+    xe_l2_norm.inc xe_gdn_norm_q8.inc xe_sigmoid_mul_q8.inc xe_ssm_gate.inc xe_gdn.inc xe_gdn_conv_silu.inc xe_topk_shortlist.inc xe_gdn_conv_silu_replay.inc xe_fa_decode_256.inc xe_fa_reduce_256.inc xe_fa_prefill_256.inc xe_gdn_store.inc xe_argmax.inc xe_lm_topk.inc xe_lm_topk_merge.inc)
 target_include_directories(xe_vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(xe_vulkan PROPERTIES OUTPUT_NAME ggml-vulkan SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/xe" CXX_VISIBILITY_PRESET hidden

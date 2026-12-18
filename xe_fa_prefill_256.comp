@@ -1,0 +1,238 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer QBuf    { float    q_f[];     };
+layout(binding = 1) readonly  buffer KBuf    { f16vec4  k_buf[];   };
+layout(binding = 2) readonly  buffer VBuf    { f16vec4  v_buf[];   };
+layout(binding = 3) readonly  buffer MaskBuf { uint     m_buf[];   };
+layout(binding = 4) writeonly buffer DstBuf  { float    dst_f[];   };
+layout(binding = 5) writeonly buffer SkBuf   { vec4     sk_buf[];  };
+layout(binding = 6) writeonly buffer SkMLBuf { vec2     sk_ml[];   };
+layout(binding = 7) readonly  buffer KvRows  { uint     kv_rows[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  KV;
+    uint  split_k;
+    uint  n_kv_heads;
+    float scale;
+    uint  q_tok_stride_f;
+    uint  q_head_stride_f;
+    uint  k_tok_stride_v4;
+    uint  k_head_stride_v4;
+    uint  v_tok_stride_v4;
+    uint  v_head_stride_v4;
+    uint  m_stride_f16;
+    uint  m_base_f16;
+    uint  dst_tok_stride_f;
+    uint  dst_head_stride_f;
+    uint  n_kv_cache;
+    uint  has_kv_rows_and_base;
+    uint  N_tokens;
+    uint  nem1;
+    uint  q_base_f;
+    uint  dst_base_f;
+};
+
+const float LOG2E = 1.4426950408889634f;
+
+shared f16vec4 shK[16][64];
+shared f16vec4 shV[16][64];
+shared float   shMask[8][16];
+shared uint    shActive[16];
+shared uint    shKRow[16];
+shared uint    shAnyActive;
+
+void main() {
+    const uint t_blk     = gl_WorkGroupID.x / split_k;
+    const uint split_idx = gl_WorkGroupID.x - t_blk * split_k;
+    const uint kv_head   = gl_WorkGroupID.y;
+    const uint lid       = gl_LocalInvocationID.x;
+    const uint sg        = lid >> 4;
+    const uint lane      = lid & 15u;
+    const uint qh_local  = sg & 3u;
+    const uint t_local   = sg >> 2u;
+    const uint qh        = kv_head * 4u + qh_local;
+    const uint t_base    = t_blk * 8u;
+    const uint qt        = t_base + t_local;
+
+    const uint chunk  = ((KV + split_k - 1u) / split_k + 15u) & ~15u;
+    const uint p0     = split_idx * chunk;
+    const uint p1     = min(KV, p0 + chunk);
+
+    f16vec4 qa = f16vec4(0.0f), qb = f16vec4(0.0f), qc = f16vec4(0.0f), qd = f16vec4(0.0f);
+    if (qt < N_tokens) {
+        const float qscale = scale * LOG2E;
+        const uint q_off = q_base_f + qt * q_tok_stride_f + qh * q_head_stride_f + lane * 16u;
+        qa = f16vec4(vec4(q_f[q_off + 0u],  q_f[q_off + 1u],  q_f[q_off + 2u],  q_f[q_off + 3u])  * qscale);
+        qb = f16vec4(vec4(q_f[q_off + 4u],  q_f[q_off + 5u],  q_f[q_off + 6u],  q_f[q_off + 7u])  * qscale);
+        qc = f16vec4(vec4(q_f[q_off + 8u],  q_f[q_off + 9u],  q_f[q_off + 10u], q_f[q_off + 11u]) * qscale);
+        qd = f16vec4(vec4(q_f[q_off + 12u], q_f[q_off + 13u], q_f[q_off + 14u], q_f[q_off + 15u]) * qscale);
+    }
+
+    vec4 o0 = vec4(0.0f), o1 = vec4(0.0f), o2 = vec4(0.0f), o3 = vec4(0.0f);
+    float m = -1.0e38f;
+    float l = 0.0f;
+
+    const uint k_head_off = kv_head * k_head_stride_v4 * 2u + lane;
+    const uint v_head_off = kv_head * v_head_stride_v4 * 2u + lane;
+
+    for (uint p = p0; p < p1; p += 16u) {
+        uint act = 0u;
+        if (lid < 16u) {
+            const uint row_idx = p + lid;
+            if (row_idx < p1) {
+                [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                    float mv = -1.0e38f;
+                    const uint qrow = t_base + t;
+                    if (qrow < N_tokens) {
+                        if (qrow < nem1) {
+                            const uint elem = m_base_f16 + qrow * m_stride_f16 + row_idx;
+                            const uint packed = m_buf[elem >> 1];
+                            const vec2 pair = unpackHalf2x16(packed);
+                            mv = ((elem & 1u) == 0u) ? pair.x : pair.y;
+                            if (isinf(mv) && mv < 0.0f) {
+                                mv = -1.0e38f;
+                            }
+                        } else {
+                            mv = 0.0f;
+                        }
+                    }
+                    shMask[t][lid] = (mv > -1.0e30f) ? (mv * LOG2E) : -1.0e38f;
+                    if (mv > -1.0e30f) {
+                        act = 1u;
+                    }
+                }
+            } else {
+                [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                    shMask[t][lid] = -1.0e38f;
+                }
+            }
+            uint krow = row_idx;
+            if (act != 0u && has_kv_rows_and_base != 0u) {
+                const uint base = has_kv_rows_and_base - 1u;
+                krow = kv_rows[base + row_idx];
+                if (krow >= n_kv_cache) {
+                    act = 0u;
+                }
+            }
+            shKRow[lid] = krow;
+            shActive[lid] = act;
+        }
+        if (sg == 0u) {
+            const uint any_act = subgroupAny(act != 0u) ? 1u : 0u;
+            if (lane == 0u) {
+                shAnyActive = any_act;
+            }
+        }
+        barrier();
+
+        if (shAnyActive == 0u) {
+            continue;
+        }
+
+        if (sg < 16u) {
+            if (shActive[sg] != 0u) {
+                const uint k_off = shKRow[sg] * k_tok_stride_v4 * 2u + k_head_off;
+                shK[sg][lane]       = k_buf[k_off];
+                shK[sg][lane + 16u] = k_buf[k_off + 16u];
+                shK[sg][lane + 32u] = k_buf[k_off + 32u];
+                shK[sg][lane + 48u] = k_buf[k_off + 48u];
+            }
+        } else {
+            const uint r = sg - 16u;
+            if (shActive[r] != 0u) {
+                const uint v_off = shKRow[r] * v_tok_stride_v4 * 2u + v_head_off;
+                shV[r][lane]       = v_buf[v_off];
+                shV[r][lane + 16u] = v_buf[v_off + 16u];
+                shV[r][lane + 32u] = v_buf[v_off + 32u];
+                shV[r][lane + 48u] = v_buf[v_off + 48u];
+            }
+        }
+        barrier();
+
+        for (uint r_blk = 0u; r_blk < 16u; r_blk += 4u) {
+            if ((shActive[r_blk] | shActive[r_blk + 1u] | shActive[r_blk + 2u] | shActive[r_blk + 3u]) == 0u) {
+                continue;
+            }
+
+            float scores[4];
+            float row_max = m;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint idx = r_blk + r;
+                if (shActive[idx] == 0u) {
+                    scores[r] = -1.0e38f;
+                    continue;
+                }
+                const float part =
+                    float(dot(qa, shK[idx][lane * 4u + 0u])) +
+                    float(dot(qb, shK[idx][lane * 4u + 1u])) +
+                    float(dot(qc, shK[idx][lane * 4u + 2u])) +
+                    float(dot(qd, shK[idx][lane * 4u + 3u]));
+                const float d = subgroupAdd(part);
+                const float mv = shMask[t_local][idx];
+                const float s = (mv > -1.0e30f) ? (d + mv) : -1.0e38f;
+                scores[r] = s;
+                row_max = max(row_max, s);
+            }
+
+            if (row_max > -1.0e30f) {
+                const float alpha = (m > -1.0e30f) ? exp2(m - row_max) : 0.0f;
+                m = row_max;
+                l *= alpha;
+                o0 *= alpha;
+                o1 *= alpha;
+                o2 *= alpha;
+                o3 *= alpha;
+            }
+
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint idx = r_blk + r;
+                const float s = scores[r];
+                if (shActive[idx] == 0u || s <= -1.0e30f) {
+                    continue;
+                }
+                const float pw = exp2(s - m);
+                l += pw;
+                o0 += pw * vec4(shV[idx][lane * 4u + 0u]);
+                o1 += pw * vec4(shV[idx][lane * 4u + 1u]);
+                o2 += pw * vec4(shV[idx][lane * 4u + 2u]);
+                o3 += pw * vec4(shV[idx][lane * 4u + 3u]);
+            }
+        }
+        barrier();
+    }
+
+    if (qt < N_tokens) {
+        if (split_k == 1u) {
+            const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            const uint d_off = dst_base_f + qt * dst_tok_stride_f + qh * dst_head_stride_f + lane * 16u;
+            const vec4 r0 = o0 * inv_l;
+            const vec4 r1 = o1 * inv_l;
+            const vec4 r2 = o2 * inv_l;
+            const vec4 r3 = o3 * inv_l;
+            dst_f[d_off + 0u]  = r0.x; dst_f[d_off + 1u]  = r0.y; dst_f[d_off + 2u]  = r0.z; dst_f[d_off + 3u]  = r0.w;
+            dst_f[d_off + 4u]  = r1.x; dst_f[d_off + 5u]  = r1.y; dst_f[d_off + 6u]  = r1.z; dst_f[d_off + 7u]  = r1.w;
+            dst_f[d_off + 8u]  = r2.x; dst_f[d_off + 9u]  = r2.y; dst_f[d_off + 10u] = r2.z; dst_f[d_off + 11u] = r2.w;
+            dst_f[d_off + 12u] = r3.x; dst_f[d_off + 13u] = r3.y; dst_f[d_off + 14u] = r3.z; dst_f[d_off + 15u] = r3.w;
+        } else {
+            const uint n_qh = n_kv_heads * 4u;
+            const uint slot = (qt * n_qh + qh) * split_k + split_idx;
+            const uint sk_off = slot * 64u + lane * 4u;
+            sk_buf[sk_off]      = o0;
+            sk_buf[sk_off + 1u] = o1;
+            sk_buf[sk_off + 2u] = o2;
+            sk_buf[sk_off + 3u] = o3;
+            if (lane == 0u) {
+                sk_ml[slot] = vec2(m, l);
+            }
+        }
+    }
+}

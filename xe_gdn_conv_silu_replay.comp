@@ -1,0 +1,54 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer HistIn  { float hist_in[];  };
+layout(binding = 1) readonly  buffer QkvIn   { float qkv_in[];   };
+layout(binding = 2) readonly  buffer Weight  { float weight[];   };
+layout(binding = 3) writeonly buffer Dst     { float dst[];      };
+layout(binding = 4) writeonly buffer HistDst { float hist_dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint C;
+    uint n_tok;
+    uint n_hist;
+    uint n_dst;
+    uint hist_start;
+    uint hist_in_stride;
+    uint qkv_stride;
+    uint w_stride;
+    uint dst_stride;
+    uint hd_stride;
+};
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= C) {
+        return;
+    }
+
+    // Ring window length <= n_hist (3) + n_tok (<= 8) = 11 floats per thread.
+    float seq[12];
+    [[unroll]] for (uint r = 0; r < 3u; ++r) {
+        seq[r] = (r < n_hist) ? hist_in[r * hist_in_stride + c] : 0.0f;
+    }
+    for (uint t = 0; t < n_tok; ++t) {
+        seq[n_hist + t] = qkv_in[t * qkv_stride + c];
+    }
+
+    // Update persistent replay history rows: slice [hist_start .. hist_start + n_dst - 1].
+    for (uint r = 0; r < n_dst; ++r) {
+        hist_dst[r * hd_stride + c] = seq[hist_start + r];
+    }
+
+    const uint wb = c * w_stride;
+    const vec4 w = vec4(weight[wb], weight[wb + 1u], weight[wb + 2u], weight[wb + 3u]);
+
+    for (uint t = 0; t < n_tok; ++t) {
+        const vec4 x = vec4(seq[t], seq[t + 1u], seq[t + 2u], seq[t + 3u]);
+        const float sum = dot(x, w);
+        dst[t * dst_stride + c] = sum / (1.0f + exp(-sum));
+    }
+}

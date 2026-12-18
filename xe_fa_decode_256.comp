@@ -1,0 +1,368 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint N_TOK = 1u;
+
+layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer QBuf    { float q_f[];     };
+layout(binding = 1) readonly  buffer KBuf    { uvec4 k_buf[];   };
+layout(binding = 2) readonly  buffer VBuf    { uvec4 v_buf[];   };
+layout(binding = 3) readonly  buffer MaskBuf { uint  m_buf[];   };
+layout(binding = 4) writeonly buffer DstBuf  { float dst_f[];   };
+layout(binding = 5) writeonly buffer SkBuf   { vec4  sk_buf[];  };
+layout(binding = 6) writeonly buffer SkMLBuf { vec2  sk_ml[];   };
+layout(binding = 7) readonly  buffer KvRows  { uint  kv_rows[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  KV;
+    uint  split_k;
+    uint  n_kv_heads;
+    float scale;
+    uint  q_tok_stride_f;
+    uint  q_head_stride_f;
+    uint  k_tok_stride_v4;
+    uint  k_head_stride_v4;
+    uint  v_tok_stride_v4;
+    uint  v_head_stride_v4;
+    uint  m_stride_f16;
+    uint  m_base_f16;
+    uint  dst_tok_stride_f;
+    uint  dst_head_stride_f;
+    uint  n_kv_cache;
+    uint  has_kv_rows_and_base;
+    uint  q_base_f;
+    uint  dst_base_f;
+};
+
+const float LOG2E = 1.4426950408889634f;
+
+// N_TOK == 1 uses 4x32 SIMD32 (BC=4); N_TOK > 1 uses (4*N_TOK)x16 SIMD16 (BC=8, zero register spill).
+shared uvec4 shK[8][32];
+shared uvec4 shV[8][32];
+shared vec4  shQ[(N_TOK == 1u) ? 256u : 1u];
+shared float shMask[8][N_TOK];
+shared uint  shActive[8];
+shared uint  shKRow[8];
+shared uint  shAnyActive;
+
+void main() {
+    const uint split_idx = gl_WorkGroupID.x;
+    const uint kv_head   = gl_WorkGroupID.y;
+    const uint lid       = gl_LocalInvocationID.x;
+
+    if (N_TOK == 1u) {
+        const uint sg   = lid >> 5;
+        const uint lane = lid & 31u;
+        const uint qh   = kv_head * 4u + sg;
+
+        const uint chunk = ((KV + split_k - 1u) / split_k + 3u) & ~3u;
+        const uint p0    = split_idx * chunk;
+        const uint p1    = min(KV, p0 + chunk);
+
+        const float qscale = scale * LOG2E;
+        const uint q_off = q_base_f + qh * q_head_stride_f + lane * 8u;
+        const uint sq_off = sg * 64u + lane * 2u;
+        shQ[sq_off]      = vec4(q_f[q_off + 0u], q_f[q_off + 1u], q_f[q_off + 2u], q_f[q_off + 3u]) * qscale;
+        shQ[sq_off + 1u] = vec4(q_f[q_off + 4u], q_f[q_off + 5u], q_f[q_off + 6u], q_f[q_off + 7u]) * qscale;
+
+        vec4 o0 = vec4(0.0f);
+        vec4 o1 = vec4(0.0f);
+        float m = -1.0e38f;
+        float l = 0.0f;
+
+        const uint k_head_off = kv_head * k_head_stride_v4 + lane;
+        const uint v_head_off = kv_head * v_head_stride_v4 + lane;
+
+        for (uint p = p0; p < p1; p += 4u) {
+            if (lid < 4u) {
+                const uint row_idx = p + lid;
+                uint act = 0u;
+                float mv = -1.0e38f;
+                if (row_idx < p1) {
+                    const uint elem = m_base_f16 + row_idx;
+                    const uint packed = m_buf[elem >> 1];
+                    const vec2 pair = unpackHalf2x16(packed);
+                    mv = ((elem & 1u) == 0u) ? pair.x : pair.y;
+                    if (isinf(mv) && mv < 0.0f) {
+                        mv = -1.0e38f;
+                    }
+                }
+                shMask[lid][0] = (mv > -1.0e30f) ? (mv * LOG2E) : -1.0e38f;
+                if (mv > -1.0e30f) {
+                    act = 1u;
+                }
+                uint krow = row_idx;
+                if (act != 0u && has_kv_rows_and_base != 0u) {
+                    const uint base = has_kv_rows_and_base - 1u;
+                    krow = kv_rows[base + row_idx];
+                    if (krow >= n_kv_cache) {
+                        act = 0u;
+                    }
+                }
+                shKRow[lid] = krow;
+                shActive[lid] = act;
+            }
+            barrier();
+
+            if ((shActive[0] | shActive[1] | shActive[2] | shActive[3]) == 0u) {
+                continue;
+            }
+
+            if (shActive[sg] != 0u) {
+                const uint krow = shKRow[sg];
+                shK[sg][lane] = k_buf[krow * k_tok_stride_v4 + k_head_off];
+                shV[sg][lane] = v_buf[krow * v_tok_stride_v4 + v_head_off];
+            }
+            barrier();
+
+            float scores[4];
+            float row_max = m;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                if (shActive[r] == 0u) {
+                    scores[r] = -1.0e38f;
+                    continue;
+                }
+                const uvec4 kv = shK[r][lane];
+                const vec4 k0 = vec4(unpackHalf2x16(kv.x), unpackHalf2x16(kv.y));
+                const vec4 k1 = vec4(unpackHalf2x16(kv.z), unpackHalf2x16(kv.w));
+                const float part = dot(shQ[sq_off], k0) + dot(shQ[sq_off + 1u], k1);
+                const float dot_val = subgroupAdd(part);
+                const float mv = shMask[r][0];
+                const float s = (mv > -1.0e30f) ? (dot_val + mv) : -1.0e38f;
+                scores[r] = s;
+                row_max = max(row_max, s);
+            }
+
+            if (row_max > -1.0e30f) {
+                const float alpha = (m > -1.0e30f) ? exp2(m - row_max) : 0.0f;
+                m = row_max;
+                l *= alpha;
+                o0 *= alpha;
+                o1 *= alpha;
+            }
+
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                if (shActive[r] == 0u) {
+                    continue;
+                }
+                const float s = scores[r];
+                if (s > -1.0e30f) {
+                    const float pw = exp2(s - m);
+                    l += pw;
+                    const uvec4 vv = shV[r][lane];
+                    const vec4 v0 = vec4(unpackHalf2x16(vv.x), unpackHalf2x16(vv.y));
+                    const vec4 v1 = vec4(unpackHalf2x16(vv.z), unpackHalf2x16(vv.w));
+                    o0 += pw * v0;
+                    o1 += pw * v1;
+                }
+            }
+            barrier();
+        }
+
+        if (split_k == 1u) {
+            const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            const uint d_off = dst_base_f + qh * dst_head_stride_f + lane * 8u;
+            const vec4 r0 = o0 * inv_l;
+            const vec4 r1 = o1 * inv_l;
+            dst_f[d_off + 0u] = r0.x; dst_f[d_off + 1u] = r0.y; dst_f[d_off + 2u] = r0.z; dst_f[d_off + 3u] = r0.w;
+            dst_f[d_off + 4u] = r1.x; dst_f[d_off + 5u] = r1.y; dst_f[d_off + 6u] = r1.z; dst_f[d_off + 7u] = r1.w;
+        } else {
+            const uint slot = qh * split_k + split_idx;
+            const uint sk_off = slot * 64u + lane * 2u;
+            sk_buf[sk_off]      = o0;
+            sk_buf[sk_off + 1u] = o1;
+            if (lane == 0u) {
+                sk_ml[slot] = vec2(m, l);
+            }
+        }
+        return;
+    }
+
+    // N_TOK == 2..4: SIMD16, 1 (qh, t) pair per subgroup -> zero register spill.
+    const uint sg       = lid >> 4;
+    const uint lane     = lid & 15u;
+    const uint qh_local = sg & 3u;
+    const uint t        = sg >> 2u;
+    const uint qh       = kv_head * 4u + qh_local;
+
+    const uint chunk = ((KV + split_k - 1u) / split_k + 7u) & ~7u;
+    const uint p0    = split_idx * chunk;
+    const uint p1    = min(KV, p0 + chunk);
+
+    const float qscale = scale * LOG2E;
+    const uint q_off = q_base_f + t * q_tok_stride_f + qh * q_head_stride_f + lane * 16u;
+    const vec4 qa_in = vec4(q_f[q_off + 0u],  q_f[q_off + 1u],  q_f[q_off + 2u],  q_f[q_off + 3u])  * qscale;
+    const vec4 qb_in = vec4(q_f[q_off + 4u],  q_f[q_off + 5u],  q_f[q_off + 6u],  q_f[q_off + 7u])  * qscale;
+    const vec4 qc_in = vec4(q_f[q_off + 8u],  q_f[q_off + 9u],  q_f[q_off + 10u], q_f[q_off + 11u]) * qscale;
+    const vec4 qd_in = vec4(q_f[q_off + 12u], q_f[q_off + 13u], q_f[q_off + 14u], q_f[q_off + 15u]) * qscale;
+    const uvec4 q_f16_0 = uvec4(packHalf2x16(qa_in.xy), packHalf2x16(qa_in.zw),
+                                packHalf2x16(qb_in.xy), packHalf2x16(qb_in.zw));
+    const uvec4 q_f16_1 = uvec4(packHalf2x16(qc_in.xy), packHalf2x16(qc_in.zw),
+                                packHalf2x16(qd_in.xy), packHalf2x16(qd_in.zw));
+
+    vec4 o0 = vec4(0.0f), o1 = vec4(0.0f), o2 = vec4(0.0f), o3 = vec4(0.0f);
+    float m = -1.0e38f;
+    float l = 0.0f;
+
+    const uint k_head_off = kv_head * k_head_stride_v4 + lane;
+    const uint v_head_off = kv_head * v_head_stride_v4 + lane;
+
+    for (uint p = p0; p < p1; p += 8u) {
+        uint act = 0u;
+        if (lid < 8u) {
+            const uint row_idx = p + lid;
+            [[unroll]] for (uint tk = 0u; tk < N_TOK; ++tk) {
+                float mv = -1.0e38f;
+                if (row_idx < p1) {
+                    const uint elem = m_base_f16 + tk * m_stride_f16 + row_idx;
+                    const uint packed = m_buf[elem >> 1];
+                    const vec2 pair = unpackHalf2x16(packed);
+                    mv = ((elem & 1u) == 0u) ? pair.x : pair.y;
+                    if (isinf(mv) && mv < 0.0f) {
+                        mv = -1.0e38f;
+                    }
+                }
+                shMask[lid][tk] = (mv > -1.0e30f) ? (mv * LOG2E) : -1.0e38f;
+                if (mv > -1.0e30f) {
+                    act = 1u;
+                }
+            }
+            uint krow = row_idx;
+            if (act != 0u && has_kv_rows_and_base != 0u) {
+                const uint base = has_kv_rows_and_base - 1u;
+                krow = kv_rows[base + row_idx];
+                if (krow >= n_kv_cache) {
+                    act = 0u;
+                }
+            }
+            shKRow[lid] = krow;
+            shActive[lid] = act;
+        }
+        if (sg == 0u) {
+            const uint any_act = subgroupAny(act != 0u) ? 1u : 0u;
+            if (lane == 0u) {
+                shAnyActive = any_act;
+            }
+        }
+        barrier();
+
+        if (shAnyActive == 0u) {
+            continue;
+        }
+
+        if (N_TOK >= 4u) {
+            if (sg < 8u) {
+                if (shActive[sg] != 0u) {
+                    const uint k_off = shKRow[sg] * k_tok_stride_v4 + k_head_off;
+                    shK[sg][lane]       = k_buf[k_off];
+                    shK[sg][lane + 16u] = k_buf[k_off + 16u];
+                }
+            } else if (sg < 16u) {
+                const uint r = sg - 8u;
+                if (shActive[r] != 0u) {
+                    const uint v_off = shKRow[r] * v_tok_stride_v4 + v_head_off;
+                    shV[r][lane]       = v_buf[v_off];
+                    shV[r][lane + 16u] = v_buf[v_off + 16u];
+                }
+            }
+        } else {
+            if (sg < 8u && shActive[sg] != 0u) {
+                const uint kr = shKRow[sg];
+                const uint k_off = kr * k_tok_stride_v4 + k_head_off;
+                const uint v_off = kr * v_tok_stride_v4 + v_head_off;
+                shK[sg][lane]       = k_buf[k_off];
+                shK[sg][lane + 16u] = k_buf[k_off + 16u];
+                shV[sg][lane]       = v_buf[v_off];
+                shV[sg][lane + 16u] = v_buf[v_off + 16u];
+            }
+        }
+        barrier();
+
+        const vec4 qa = vec4(unpackHalf2x16(q_f16_0.x), unpackHalf2x16(q_f16_0.y));
+        const vec4 qb = vec4(unpackHalf2x16(q_f16_0.z), unpackHalf2x16(q_f16_0.w));
+        const vec4 qc = vec4(unpackHalf2x16(q_f16_1.x), unpackHalf2x16(q_f16_1.y));
+        const vec4 qd = vec4(unpackHalf2x16(q_f16_1.z), unpackHalf2x16(q_f16_1.w));
+
+        [[unroll]] for (uint r_blk = 0u; r_blk < 8u; r_blk += 4u) {
+            if ((shActive[r_blk] | shActive[r_blk + 1u] | shActive[r_blk + 2u] | shActive[r_blk + 3u]) != 0u) {
+                float scores[4];
+                float row_max = m;
+                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                    const uint idx = r_blk + r;
+                    if (shActive[idx] == 0u) {
+                        scores[r] = -1.0e38f;
+                        continue;
+                    }
+                    const uvec4 kv0 = shK[idx][lane * 2u];
+                    const uvec4 kv1 = shK[idx][lane * 2u + 1u];
+                    const float part =
+                        dot(qa, vec4(unpackHalf2x16(kv0.x), unpackHalf2x16(kv0.y))) +
+                        dot(qb, vec4(unpackHalf2x16(kv0.z), unpackHalf2x16(kv0.w))) +
+                        dot(qc, vec4(unpackHalf2x16(kv1.x), unpackHalf2x16(kv1.y))) +
+                        dot(qd, vec4(unpackHalf2x16(kv1.z), unpackHalf2x16(kv1.w)));
+                    const float d = subgroupAdd(part);
+                    const float mv = shMask[idx][t];
+                    const float s = (mv > -1.0e30f) ? (d + mv) : -1.0e38f;
+                    scores[r] = s;
+                    row_max = max(row_max, s);
+                }
+
+                if (row_max > -1.0e30f) {
+                    const float alpha = (m > -1.0e30f) ? exp2(m - row_max) : 0.0f;
+                    m = row_max;
+                    l *= alpha;
+                    o0 *= alpha;
+                    o1 *= alpha;
+                    o2 *= alpha;
+                    o3 *= alpha;
+                }
+
+                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                    const uint idx = r_blk + r;
+                    const float s = scores[r];
+                    if (shActive[idx] == 0u || s <= -1.0e30f) {
+                        continue;
+                    }
+                    const float pw = exp2(s - m);
+                    l += pw;
+                    const uvec4 vv0 = shV[idx][lane * 2u];
+                    const uvec4 vv1 = shV[idx][lane * 2u + 1u];
+                    o0 += pw * vec4(unpackHalf2x16(vv0.x), unpackHalf2x16(vv0.y));
+                    o1 += pw * vec4(unpackHalf2x16(vv0.z), unpackHalf2x16(vv0.w));
+                    o2 += pw * vec4(unpackHalf2x16(vv1.x), unpackHalf2x16(vv1.y));
+                    o3 += pw * vec4(unpackHalf2x16(vv1.z), unpackHalf2x16(vv1.w));
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (split_k == 1u) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const uint d_off = dst_base_f + t * dst_tok_stride_f + qh * dst_head_stride_f + lane * 16u;
+        const vec4 r0 = o0 * inv_l;
+        const vec4 r1 = o1 * inv_l;
+        const vec4 r2 = o2 * inv_l;
+        const vec4 r3 = o3 * inv_l;
+        dst_f[d_off + 0u]  = r0.x; dst_f[d_off + 1u]  = r0.y; dst_f[d_off + 2u]  = r0.z; dst_f[d_off + 3u]  = r0.w;
+        dst_f[d_off + 4u]  = r1.x; dst_f[d_off + 5u]  = r1.y; dst_f[d_off + 6u]  = r1.z; dst_f[d_off + 7u]  = r1.w;
+        dst_f[d_off + 8u]  = r2.x; dst_f[d_off + 9u]  = r2.y; dst_f[d_off + 10u] = r2.z; dst_f[d_off + 11u] = r2.w;
+        dst_f[d_off + 12u] = r3.x; dst_f[d_off + 13u] = r3.y; dst_f[d_off + 14u] = r3.z; dst_f[d_off + 15u] = r3.w;
+    } else {
+        const uint n_qh = n_kv_heads * 4u;
+        const uint slot = (t * n_qh + qh) * split_k + split_idx;
+        const uint sk_off = slot * 64u + lane * 4u;
+        sk_buf[sk_off]      = o0;
+        sk_buf[sk_off + 1u] = o1;
+        sk_buf[sk_off + 2u] = o2;
+        sk_buf[sk_off + 3u] = o3;
+        if (lane == 0u) {
+            sk_ml[slot] = vec2(m, l);
+        }
+    }
+}

@@ -7,6 +7,12 @@
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 1) const uint K_PAIRS = 0u;
 layout(constant_id = 2) const uint N_COLS  = 1u;
+layout(constant_id = 3) const uint LM_PACKED = 0u;
+layout(constant_id = 4) const uint SLM_STRIDE = 72u;
+layout(constant_id = 5) const uint WG_GROUPS = 1u;
+// Per-token pruning of Q8_1 activation blocks in the 3584-wide FFN down
+// projection only. Zero specializes away the scoring and skipping path.
+layout(constant_id = 6) const uint PRUNE_PERMILLE = 0u;
 
 layout(push_constant) uniform parameter {
     uint ncols;
@@ -30,7 +36,144 @@ layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer F0 { float data_f0[]; };
 layout(binding = 4) readonly buffer F1 { float data_f1[]; };
 
+layout(binding = 4) buffer Stats { uint counts[]; };
+const uint XE_SLM_SIZE = ((K_PAIRS != 0u) && (N_COLS > 1u) && (N_COLS <= 8u)) ? (N_COLS * SLM_STRIDE) : 1u;
+
 shared float partial[32][8];
+shared vec2 pairSums[32][2];
+shared uvec4 smem_b[XE_SLM_SIZE];
+
+// Each phase handles one 512-element tile of both rows. xe_eligible_weight
+// requires an even row count, including the aligned prefix and tail.
+void accumulatePair(uint g, uint r0_u4, uint r1_u4, uint b_batch, uint b_vec_u4,
+                    bool use_slm, inout float acc0[N_COLS], inout float acc1[N_COLS]) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sub = lane & 3u;
+    const uint b_off = (g * 4u + (lane >> 2u)) * 9u;
+
+    if (N_COLS > 1u) {
+        {
+            const uint s0_u4 = (LM_PACKED != 0u) ? (r0_u4 + g * 2u) : (r0_u4 + g * 34u);
+            const uint p0_u4 = (LM_PACKED != 0u) ? (r0_u4 + 4u + g * 32u) : (s0_u4 + 2u);
+            const vec2 sc0_p = unpackHalf2x16(data_a[s0_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+            const float d_a0 = ((lane & 1u) == 0u) ? sc0_p.x : sc0_p.y;
+            const uvec4 w00  = data_a[p0_u4 + lane];
+            const uvec4 w01  = data_a[p0_u4 + 16u + lane];
+
+            [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+                float d_b;
+                uvec4 xb0, xb1;
+                if (use_slm) {
+                    const uint s_off = c * SLM_STRIDE + b_off;
+                    d_b = unpackHalf2x16(smem_b[s_off][sub]).x;
+                    xb0 = smem_b[s_off + 1u + 2u * sub];
+                    xb1 = smem_b[s_off + 2u + 2u * sub];
+                } else {
+                    const uint x4_u4 = b_batch + c * b_vec_u4 + b_off;
+                    d_b = unpackHalf2x16(data_b[x4_u4][sub]).x;
+                    xb0 = data_b[x4_u4 + 1u + 2u * sub];
+                    xb1 = data_b[x4_u4 + 2u + 2u * sub];
+                }
+
+                int s0 = 0;
+                s0 += dotPacked4x8EXT(int(w00.x), int(xb0.x));
+                s0 += dotPacked4x8EXT(int(w00.y), int(xb0.y));
+                s0 += dotPacked4x8EXT(int(w00.z), int(xb0.z));
+                s0 += dotPacked4x8EXT(int(w00.w), int(xb0.w));
+                s0 += dotPacked4x8EXT(int(w01.x), int(xb1.x));
+                s0 += dotPacked4x8EXT(int(w01.y), int(xb1.y));
+                s0 += dotPacked4x8EXT(int(w01.z), int(xb1.z));
+                s0 += dotPacked4x8EXT(int(w01.w), int(xb1.w));
+                acc0[c] += (float(s0) * d_a0) * d_b;
+            }
+        }
+        {
+            const uint s1_u4 = (LM_PACKED != 0u) ? (r1_u4 + g * 2u) : (r1_u4 + g * 34u);
+            const uint p1_u4 = (LM_PACKED != 0u) ? (r1_u4 + 4u + g * 32u) : (s1_u4 + 2u);
+            const vec2 sc1_p = unpackHalf2x16(data_a[s1_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+            const float d_a1 = ((lane & 1u) == 0u) ? sc1_p.x : sc1_p.y;
+            const uvec4 w10  = data_a[p1_u4 + lane];
+            const uvec4 w11  = data_a[p1_u4 + 16u + lane];
+
+            [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+                float d_b;
+                uvec4 xb0, xb1;
+                if (use_slm) {
+                    const uint s_off = c * SLM_STRIDE + b_off;
+                    d_b = unpackHalf2x16(smem_b[s_off][sub]).x;
+                    xb0 = smem_b[s_off + 1u + 2u * sub];
+                    xb1 = smem_b[s_off + 2u + 2u * sub];
+                } else {
+                    const uint x4_u4 = b_batch + c * b_vec_u4 + b_off;
+                    d_b = unpackHalf2x16(data_b[x4_u4][sub]).x;
+                    xb0 = data_b[x4_u4 + 1u + 2u * sub];
+                    xb1 = data_b[x4_u4 + 2u + 2u * sub];
+                }
+
+                int s1 = 0;
+                s1 += dotPacked4x8EXT(int(w10.x), int(xb0.x));
+                s1 += dotPacked4x8EXT(int(w10.y), int(xb0.y));
+                s1 += dotPacked4x8EXT(int(w10.z), int(xb0.z));
+                s1 += dotPacked4x8EXT(int(w10.w), int(xb0.w));
+                s1 += dotPacked4x8EXT(int(w11.x), int(xb1.x));
+                s1 += dotPacked4x8EXT(int(w11.y), int(xb1.y));
+                s1 += dotPacked4x8EXT(int(w11.z), int(xb1.z));
+                s1 += dotPacked4x8EXT(int(w11.w), int(xb1.w));
+                acc1[c] += (float(s1) * d_a1) * d_b;
+            }
+        }
+        return;
+    }
+
+    const uint s0_u4 = (LM_PACKED != 0u) ? (r0_u4 + g * 2u) : (r0_u4 + g * 34u);
+    const uint p0_u4 = (LM_PACKED != 0u) ? (r0_u4 + 4u + g * 32u) : (s0_u4 + 2u);
+    const vec2 sc0_p = unpackHalf2x16(data_a[s0_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+    const float d_a0 = ((lane & 1u) == 0u) ? sc0_p.x : sc0_p.y;
+    const uvec4 w00  = data_a[p0_u4 + lane];
+    const uvec4 w01  = data_a[p0_u4 + 16u + lane];
+
+    uvec4 w10 = uvec4(0u), w11 = uvec4(0u);
+    float d_a1 = 0.0;
+    {
+        const uint s1_u4 = (LM_PACKED != 0u) ? (r1_u4 + g * 2u) : (r1_u4 + g * 34u);
+        const uint p1_u4 = (LM_PACKED != 0u) ? (r1_u4 + 4u + g * 32u) : (s1_u4 + 2u);
+        const vec2 sc1_p = unpackHalf2x16(data_a[s1_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+        d_a1 = ((lane & 1u) == 0u) ? sc1_p.x : sc1_p.y;
+        w10  = data_a[p1_u4 + lane];
+        w11  = data_a[p1_u4 + 16u + lane];
+    }
+
+    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+        const uint x4_u4 = b_batch + c * b_vec_u4 + b_off;
+        const float d_b  = unpackHalf2x16(data_b[x4_u4][sub]).x;
+        const uvec4 xb0  = data_b[x4_u4 + 1u + 2u * sub];
+        const uvec4 xb1  = data_b[x4_u4 + 2u + 2u * sub];
+
+        int s0 = 0;
+        s0 += dotPacked4x8EXT(int(w00.x), int(xb0.x));
+        s0 += dotPacked4x8EXT(int(w00.y), int(xb0.y));
+        s0 += dotPacked4x8EXT(int(w00.z), int(xb0.z));
+        s0 += dotPacked4x8EXT(int(w00.w), int(xb0.w));
+        s0 += dotPacked4x8EXT(int(w01.x), int(xb1.x));
+        s0 += dotPacked4x8EXT(int(w01.y), int(xb1.y));
+        s0 += dotPacked4x8EXT(int(w01.z), int(xb1.z));
+        s0 += dotPacked4x8EXT(int(w01.w), int(xb1.w));
+        acc0[c] += (float(s0) * d_a0) * d_b;
+
+        {
+            int s1 = 0;
+            s1 += dotPacked4x8EXT(int(w10.x), int(xb0.x));
+            s1 += dotPacked4x8EXT(int(w10.y), int(xb0.y));
+            s1 += dotPacked4x8EXT(int(w10.z), int(xb0.z));
+            s1 += dotPacked4x8EXT(int(w10.w), int(xb0.w));
+            s1 += dotPacked4x8EXT(int(w11.x), int(xb1.x));
+            s1 += dotPacked4x8EXT(int(w11.y), int(xb1.y));
+            s1 += dotPacked4x8EXT(int(w11.z), int(xb1.z));
+            s1 += dotPacked4x8EXT(int(w11.w), int(xb1.w));
+            acc1[c] += (float(s1) * d_a1) * d_b;
+        }
+    }
+}
 
 void main() {
     const uint sg_id = gl_SubgroupID;
@@ -66,6 +209,17 @@ void main() {
         }
         if (row0 >= p.stride_d) return;
 
+        const bool use_slm = (N_COLS > 1u) && (N_COLS <= 8u) && (n_groups == 2u) && (p.ne12 == 1u) && (p.ne02 == 1u) && ((p.stride_d & 7u) == 0u) && ((p.fusion_flags & 0x200u) == 0u);
+        if (use_slm) {
+            const uint total_u4 = N_COLS * 72u;
+            for (uint idx = gl_LocalInvocationID.x; idx < total_u4; idx += gl_WorkGroupSize.x) {
+                const uint col = idx / 72u;
+                const uint rem = idx - col * 72u;
+                smem_b[col * SLM_STRIDE + rem] = data_b[col * b_vec_u4 + rem];
+            }
+            barrier();
+        }
+
         float acc0[N_COLS];
         float acc1[N_COLS];
         [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
@@ -76,11 +230,89 @@ void main() {
         const uint r0_u4  = a_batch + row0 * row_u4;
         const uint r1_u4  = r0_u4 + (has_r1 ? row_u4 : 0u);
 
-        for (uint g = phase; g < n_groups; g += 2u) {
+        // At K=1024 each subgroup has exactly one tile. Keep the loop
+        // for other widths without carrying its control flow into this path.
+        if (n_groups == 2u) {
+            accumulatePair(phase, r0_u4, r1_u4, b_batch, b_vec_u4, use_slm, acc0, acc1);
+        } else {
+            for (uint g = phase; g < n_groups; g += 2u)
+                accumulatePair(g, r0_u4, r1_u4, b_batch, b_vec_u4, false, acc0, acc1);
+        }
+
+        [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+            const float sg0 = subgroupAdd(acc0[c]);
+            const float sg1 = subgroupAdd(acc1[c]);
+            if (lane == 0u) {
+                pairSums[pair_id * N_COLS + c][phase] = vec2(sg0, sg1);
+            }
+        }
+        barrier();
+
+        if (phase == 0u && lane == 0u) {
+            [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+                const uint idx_p = pair_id * N_COLS + c;
+                const vec2 sums = pairSums[idx_p][0] + pairSums[idx_p][1];
+                float tot0 = sums.x;
+                const uint out0 = d_batch + c * p.batch_stride_d + row0;
+                if ((p.fusion_flags & 1u) != 0u) tot0 += data_f0[out0];
+                if ((p.fusion_flags & 2u) != 0u) tot0 += data_f1[out0];
+                data_d[out0] = tot0;
+
+                if (has_r1) {
+                    float tot1 = sums.y;
+                    const uint out1 = out0 + 1u;
+                    if ((p.fusion_flags & 1u) != 0u) tot1 += data_f0[out1];
+                    if ((p.fusion_flags & 2u) != 0u) tot1 += data_f1[out1];
+                    data_d[out1] = tot1;
+                }
+            }
+        }
+        return;
+    }
+
+    const uint l_nsg  = nsg / WG_GROUPS;
+    const uint grp_id = sg_id / l_nsg;
+    const uint l_sg   = sg_id - grp_id * l_nsg;
+    const uint row0   = (gl_WorkGroupID.x * WG_GROUPS + grp_id) * 2u;
+    const bool valid_row = row0 < p.stride_d;
+    const bool has_r1 = valid_row && ((row0 + 1u) < p.stride_d);
+
+    float acc0[N_COLS];
+    float acc1[N_COLS];
+    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+        acc0[c] = 0.0;
+        acc1[c] = 0.0;
+    }
+
+    if (valid_row) {
+        for (uint g = l_sg; g < n_groups; g += l_nsg) {
             const uint sub = lane & 3u;
             const uint b_off = (g * 4u + (lane >> 2u)) * 9u;
 
-            const uint w0_u4 = r0_u4 + g * 34u;
+            // A Q8_1 block scale is proportional to the peak absolute
+            // activation of its 32 channels. Each subgroup covers 16 blocks.
+            // Score each column independently so batching cannot affect its
+            // mask. Avoid both weight loads when no column needs this lane.
+            uint keep = 0u;
+            uint threshold = PRUNE_PERMILLE == 501u ? (p.fusion_flags >> 16u) : PRUNE_PERMILLE;
+            if (threshold != 0u) {
+                [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+                    const uint off = b_batch + c * b_vec_u4 + b_off;
+                    float peak = abs(unpackHalf2x16(data_b[off][sub]).x);
+                    float cutoff = subgroupMax(peak) * (float(threshold) * 0.001);
+                    if (!(peak < cutoff)) keep |= 1u << c;
+                }
+                if (PRUNE_PERMILLE == 501u && row0 == 0u && (p.fusion_flags & 0x400u) != 0u) {
+                    uint i = (p.fusion_flags & 0x800u) == 0u ? 0u : 2u;
+                    atomicAdd(counts[i], N_COLS - uint(bitCount(keep)));
+                    atomicAdd(counts[i+1u], N_COLS);
+                    atomicAdd(counts[4], keep == 0u ? 1u : 0u);
+                    atomicAdd(counts[5], 1u);
+                }
+                if (keep == 0u) continue;
+            }
+
+            const uint w0_u4 = a_batch + row0 * row_u4 + g * 34u;
             const vec2 sc0_p = unpackHalf2x16(data_a[w0_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
             const float d_a0 = ((lane & 1u) == 0u) ? sc0_p.x : sc0_p.y;
             const uvec4 w00  = data_a[w0_u4 + 2u + lane];
@@ -89,7 +321,7 @@ void main() {
             uvec4 w10 = uvec4(0u), w11 = uvec4(0u);
             float d_a1 = 0.0;
             if (has_r1) {
-                const uint w1_u4 = r1_u4 + g * 34u;
+                const uint w1_u4 = w0_u4 + row_u4;
                 const vec2 sc1_p = unpackHalf2x16(data_a[w1_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
                 d_a1 = ((lane & 1u) == 0u) ? sc1_p.x : sc1_p.y;
                 w10  = data_a[w1_u4 + 2u + lane];
@@ -97,6 +329,7 @@ void main() {
             }
 
             [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+                if (threshold != 0u && (keep & (1u << c)) == 0u) continue;
                 const uint x4_u4 = b_batch + c * b_vec_u4 + b_off;
                 const float d_b  = unpackHalf2x16(data_b[x4_u4][sub]).x;
                 const uvec4 xb0  = data_b[x4_u4 + 1u + 2u * sub];
@@ -127,126 +360,34 @@ void main() {
                 }
             }
         }
+    }
 
-        [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
-            const float sg0 = subgroupAdd(acc0[c]);
-            const float sg1 = subgroupAdd(acc1[c]);
-            if (lane == 0u) {
-                partial[(pair_id * N_COLS + c) * 2u + 0u][phase] = sg0;
-                partial[(pair_id * N_COLS + c) * 2u + 1u][phase] = sg1;
-            }
+    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+        const float sg0 = subgroupAdd(acc0[c]);
+        const float sg1 = subgroupAdd(acc1[c]);
+        if (lane == 0u && valid_row) {
+            partial[(grp_id * N_COLS + c) * 2u + 0u][l_sg] = sg0;
+            partial[(grp_id * N_COLS + c) * 2u + 1u][l_sg] = sg1;
         }
-        barrier();
+    }
+    barrier();
 
-        if (phase == 0u && lane == 0u) {
-            [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
-                const uint idx_p = (pair_id * N_COLS + c) * 2u;
-                float tot0 = partial[idx_p + 0u][0] + partial[idx_p + 0u][1];
+    if (valid_row) {
+        for (uint c = l_sg; c < N_COLS; c += l_nsg) {
+            float tot0 = subgroupAdd((lane < l_nsg) ? partial[(grp_id * N_COLS + c) * 2u + 0u][lane] : 0.0);
+            float tot1 = subgroupAdd((lane < l_nsg) ? partial[(grp_id * N_COLS + c) * 2u + 1u][lane] : 0.0);
+            if (lane == 0u) {
                 const uint out0 = d_batch + c * p.batch_stride_d + row0;
                 if ((p.fusion_flags & 1u) != 0u) tot0 += data_f0[out0];
                 if ((p.fusion_flags & 2u) != 0u) tot0 += data_f1[out0];
                 data_d[out0] = tot0;
 
                 if (has_r1) {
-                    float tot1 = partial[idx_p + 1u][0] + partial[idx_p + 1u][1];
                     const uint out1 = out0 + 1u;
                     if ((p.fusion_flags & 1u) != 0u) tot1 += data_f0[out1];
                     if ((p.fusion_flags & 2u) != 0u) tot1 += data_f1[out1];
                     data_d[out1] = tot1;
                 }
-            }
-        }
-        return;
-    }
-
-    const uint row0 = gl_WorkGroupID.x * 2u;
-    if (row0 >= p.stride_d) return;
-
-    float acc0[N_COLS];
-    float acc1[N_COLS];
-    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
-        acc0[c] = 0.0;
-        acc1[c] = 0.0;
-    }
-    const bool has_r1 = (row0 + 1u) < p.stride_d;
-
-    for (uint g = sg_id; g < n_groups; g += nsg) {
-        const uint sub = lane & 3u;
-        const uint b_off = (g * 4u + (lane >> 2u)) * 9u;
-
-        const uint w0_u4 = a_batch + row0 * row_u4 + g * 34u;
-        const vec2 sc0_p = unpackHalf2x16(data_a[w0_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
-        const float d_a0 = ((lane & 1u) == 0u) ? sc0_p.x : sc0_p.y;
-        const uvec4 w00  = data_a[w0_u4 + 2u + lane];
-        const uvec4 w01  = data_a[w0_u4 + 18u + lane];
-
-        uvec4 w10 = uvec4(0u), w11 = uvec4(0u);
-        float d_a1 = 0.0;
-        if (has_r1) {
-            const uint w1_u4 = w0_u4 + row_u4;
-            const vec2 sc1_p = unpackHalf2x16(data_a[w1_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
-            d_a1 = ((lane & 1u) == 0u) ? sc1_p.x : sc1_p.y;
-            w10  = data_a[w1_u4 + 2u + lane];
-            w11  = data_a[w1_u4 + 18u + lane];
-        }
-
-        [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
-            const uint x4_u4 = b_batch + c * b_vec_u4 + b_off;
-            const float d_b  = unpackHalf2x16(data_b[x4_u4][sub]).x;
-            const uvec4 xb0  = data_b[x4_u4 + 1u + 2u * sub];
-            const uvec4 xb1  = data_b[x4_u4 + 2u + 2u * sub];
-
-            int s0 = 0;
-            s0 += dotPacked4x8EXT(int(w00.x), int(xb0.x));
-            s0 += dotPacked4x8EXT(int(w00.y), int(xb0.y));
-            s0 += dotPacked4x8EXT(int(w00.z), int(xb0.z));
-            s0 += dotPacked4x8EXT(int(w00.w), int(xb0.w));
-            s0 += dotPacked4x8EXT(int(w01.x), int(xb1.x));
-            s0 += dotPacked4x8EXT(int(w01.y), int(xb1.y));
-            s0 += dotPacked4x8EXT(int(w01.z), int(xb1.z));
-            s0 += dotPacked4x8EXT(int(w01.w), int(xb1.w));
-            acc0[c] += (float(s0) * d_a0) * d_b;
-
-            if (has_r1) {
-                int s1 = 0;
-                s1 += dotPacked4x8EXT(int(w10.x), int(xb0.x));
-                s1 += dotPacked4x8EXT(int(w10.y), int(xb0.y));
-                s1 += dotPacked4x8EXT(int(w10.z), int(xb0.z));
-                s1 += dotPacked4x8EXT(int(w10.w), int(xb0.w));
-                s1 += dotPacked4x8EXT(int(w11.x), int(xb1.x));
-                s1 += dotPacked4x8EXT(int(w11.y), int(xb1.y));
-                s1 += dotPacked4x8EXT(int(w11.z), int(xb1.z));
-                s1 += dotPacked4x8EXT(int(w11.w), int(xb1.w));
-                acc1[c] += (float(s1) * d_a1) * d_b;
-            }
-        }
-    }
-
-    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
-        const float sg0 = subgroupAdd(acc0[c]);
-        const float sg1 = subgroupAdd(acc1[c]);
-        if (lane == 0u) {
-            partial[c * 2u + 0u][sg_id] = sg0;
-            partial[c * 2u + 1u][sg_id] = sg1;
-        }
-    }
-    barrier();
-
-    if (sg_id < N_COLS) {
-        const uint c = sg_id;
-        float tot0 = subgroupAdd((lane < nsg) ? partial[c * 2u + 0u][lane] : 0.0);
-        float tot1 = subgroupAdd((lane < nsg) ? partial[c * 2u + 1u][lane] : 0.0);
-        if (lane == 0u) {
-            const uint out0 = d_batch + c * p.batch_stride_d + row0;
-            if ((p.fusion_flags & 1u) != 0u) tot0 += data_f0[out0];
-            if ((p.fusion_flags & 2u) != 0u) tot0 += data_f1[out0];
-            data_d[out0] = tot0;
-
-            if (has_r1) {
-                const uint out1 = out0 + 1u;
-                if ((p.fusion_flags & 1u) != 0u) tot1 += data_f0[out1];
-                if ((p.fusion_flags & 2u) != 0u) tot1 += data_f1[out1];
-                data_d[out1] = tot1;
             }
         }
     }

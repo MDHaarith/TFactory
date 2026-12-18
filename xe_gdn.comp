@@ -3,8 +3,8 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Specialized Iris Xe SIMD16 Gated DeltaNet with direct StateOut write + speculative replay.
-layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+// Specialized Iris Xe SIMD16 Gated DeltaNet: 128 threads (8 cols/WG) sharing q, k, g, beta in SLM.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter {
     uint H;
@@ -38,9 +38,16 @@ layout(binding = 9)  readonly buffer PVBuf       { float data_pv[]; };
 layout(binding = 10) readonly buffer PGBBuf      { float data_pgb[]; };
 layout(binding = 11) readonly buffer NRepBuf     { int   data_n_rep[]; };
 
+shared float smem_k[128];
+shared float smem_q[128];
+shared float smem_gb[2];
+shared int   smem_nrep;
+
 void main() {
     const uint head_id = gl_WorkGroupID.x;
-    const uint col     = gl_WorkGroupID.z;
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint sg_id   = gl_SubgroupID;
+    const uint col     = gl_WorkGroupID.z * 8u + sg_id;
     const uint lane    = gl_SubgroupInvocationID;
 
     const uint iq1 = head_id; // neq1 == H in Qwen3.5 (16 == 16)
@@ -59,19 +66,36 @@ void main() {
     }
 
     if (replay) {
-        const uint n_r = uint(clamp(data_n_rep[p.nrep_off], 0, int(n_pend)));
+        const uint k_base = p.pk_off + iq1 * p.spk1;
+        const uint g_base = p.pgb_off + head_id * p.spg1;
+        const uint v_base = p.pv_off + head_id * p.spv1;
+        if (tid == 0u) {
+            smem_nrep = clamp(data_n_rep[p.nrep_off], 0, int(n_pend));
+        }
+        barrier();
+        const uint n_r = uint(smem_nrep);
         for (uint t = 0u; t < n_r; ++t) {
-            const uint k_off = p.pk_off + t * p.spk2 + iq1 * p.spk1;
-            const uint v_off = p.pv_off + t * p.spv2 + head_id * p.spv1;
-            const uint g_off = p.pgb_off + t * p.spg2 + head_id * p.spg1;
+            if (t > 0u) {
+                barrier();
+            }
+            const uint k_off = k_base + t * p.spk2;
+            const uint v_off = v_base + t * p.spv2;
+            const uint g_off = g_base + t * p.spg2;
 
-            const float beta_val = data_pgb[g_off + n_pend * p.spg2];
-            const float g_val    = exp(data_pgb[g_off]);
+            smem_k[tid] = data_pk[k_off + tid];
+            if (tid == 0u) {
+                smem_gb[0] = exp(data_pgb[g_off]);
+                smem_gb[1] = data_pgb[g_off + n_pend * p.spg2];
+            }
+            barrier();
+
+            const float g_val    = smem_gb[0];
+            const float beta_val = smem_gb[1];
             const float v_val    = data_pv[v_off + col];
 
             float k_reg[8];
             [[unroll]] for (uint r = 0u; r < 8u; ++r) {
-                k_reg[r] = data_pk[k_off + r * 16u + lane];
+                k_reg[r] = smem_k[r * 16u + lane];
             }
 
             float kv_shard = 0.0;
@@ -85,6 +109,9 @@ void main() {
                 s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
             }
         }
+        if (n_r > 0u && p.n_tokens > 0u) {
+            barrier();
+        }
 
         if (keep && write_out) {
             [[unroll]] for (uint r = 0u; r < 8u; ++r) {
@@ -97,21 +124,32 @@ void main() {
     uint attn_off = p.d_off + head_id * 128u;
 
     for (uint t = 0u; t < p.n_tokens; ++t) {
+        if (t > 0u) {
+            barrier();
+        }
         const uint q_off = p.q_off + t * p.sq2 + iq1 * p.sq1;
         const uint k_off = p.k_off + t * p.sk2 + iq1 * p.sk1;
         const uint v_off = p.v_off + t * p.sv2 + head_id * p.sv1;
         const uint g_off = p.g_off + t * p.sg2 + head_id * p.sg1;
         const uint b_off = p.b_off + t * p.sb2 + head_id * p.sb1;
 
-        const float beta_val = data_beta[b_off];
-        const float g_val    = exp(data_g[g_off]);
+        smem_k[tid] = data_k[k_off + tid];
+        smem_q[tid] = data_q[q_off + tid];
+        if (tid == 0u) {
+            smem_gb[0] = exp(data_g[g_off]);
+            smem_gb[1] = data_beta[b_off];
+        }
+        barrier();
+
+        const float g_val    = smem_gb[0];
+        const float beta_val = smem_gb[1];
         const float v_val    = data_v[v_off + col];
 
         float k_reg[8], q_reg[8];
         [[unroll]] for (uint r = 0u; r < 8u; ++r) {
             const uint row = r * 16u + lane;
-            k_reg[r] = data_k[k_off + row];
-            q_reg[r] = data_q[q_off + row];
+            k_reg[r] = smem_k[row];
+            q_reg[r] = smem_q[row];
         }
 
         float kv_shard = 0.0;

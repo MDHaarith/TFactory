@@ -1,0 +1,114 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint stride_d;
+    uint n_wgs;
+} p;
+
+layout(binding = 0) readonly  buffer S { uvec2 src[]; };
+layout(binding = 1) writeonly buffer D { uint  dst[]; };
+
+shared float wg_v[8][16];
+shared int   wg_id[8][16];
+shared uint  wg_has_nan;
+
+void insert_top16(float val, int id, inout float tv, inout int tid, uint lane) {
+    const float tail_v  = subgroupBroadcast(tv, 15u);
+    const int   tail_id = subgroupBroadcast(tid, 15u);
+    if (val > tail_v || (val == tail_v && id < tail_id)) {
+        const bool beats = (val > tv) || (val == tv && id < tid);
+        const uint mask = subgroupBallot(beats).x & 0xffffu;
+        const uint rank = findLSB(mask);
+        const float pv  = subgroupShuffleUp(tv, 1u);
+        const int   pid = subgroupShuffleUp(tid, 1u);
+        if (lane == rank) {
+            tv  = val;
+            tid = id;
+        } else if (lane > rank) {
+            tv  = pv;
+            tid = pid;
+        }
+    }
+}
+
+// Stage 2: Exact merge of Stage-1 per-WG sorted Top-16 lists into dst[c * stride_d + 0..33].
+void main() {
+    const uint tid_l = gl_LocalInvocationID.x;
+    const uint sg_id = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint col   = gl_WorkGroupID.x;
+
+    if (tid_l == 0u) {
+        wg_has_nan = 0u;
+    }
+    barrier();
+
+    const float neg_inf = uintBitsToFloat(0xff800000u);
+    float tv = neg_inf;
+    int   tid = 0x7fffffff;
+    const uint base = col * p.n_wgs * 16u;
+
+    for (uint w = sg_id; w < p.n_wgs; w += 8u) {
+        const uvec2 h = src[base + w * 16u];
+        const float hv = uintBitsToFloat(h.x);
+        const int   hid = int(h.y);
+        if (!(hv == hv)) {
+            if (lane == 0u) atomicOr(wg_has_nan, 1u);
+            continue;
+        }
+        const float tail_v  = subgroupBroadcast(tv, 15u);
+        const int   tail_id = subgroupBroadcast(tid, 15u);
+        if (hv < tail_v || (hv == tail_v && hid >= tail_id)) {
+            continue;
+        }
+        insert_top16(hv, hid, tv, tid, lane);
+        for (uint k = 1u; k < 16u; ++k) {
+            const uvec2 e = src[base + w * 16u + k];
+            const float ev = uintBitsToFloat(e.x);
+            const int   eid = int(e.y);
+            const float cur_tail_v  = subgroupBroadcast(tv, 15u);
+            const int   cur_tail_id = subgroupBroadcast(tid, 15u);
+            if (ev < cur_tail_v || (ev == cur_tail_v && eid >= cur_tail_id)) {
+                break;
+            }
+            insert_top16(ev, eid, tv, tid, lane);
+        }
+    }
+
+    wg_v[sg_id][lane]  = tv;
+    wg_id[sg_id][lane] = tid;
+    barrier();
+
+    if (sg_id == 0u) {
+        const uint d_base = col * p.stride_d;
+        uint ptr = 0u;
+        for (uint k = 0u; k < 16u; ++k) {
+            const bool valid   = (lane < 8u) && (ptr < 16u);
+            const float v      = valid ? wg_v[lane][ptr] : neg_inf;
+            const int   id     = valid ? wg_id[lane][ptr] : 0x7fffffff;
+            const float best_v = subgroupMax(v);
+            const int   cand_id = (v == best_v) ? id : 0x7fffffff;
+            const int   best_id = subgroupMin(cand_id);
+            if (valid && v == best_v && id == best_id) {
+                ptr++;
+            }
+            if (lane == 0u) {
+                dst[d_base + k * 2u]      = floatBitsToUint(best_v);
+                dst[d_base + k * 2u + 1u] = uint(best_id);
+            }
+        }
+        if (lane == 0u) {
+            const bool ok = (wg_has_nan == 0u);
+            dst[d_base + 32u] = ok ? 0x5845544bu : 0u;
+            dst[d_base + 33u] = ok ? 0x3136544bu : 0u;
+        }
+    }
+}

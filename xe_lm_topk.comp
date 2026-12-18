@@ -1,0 +1,145 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_EXT_integer_dot_product : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint N_COLS = 1u;
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint fusion_flags;
+    uint base_work_group_y;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+} p;
+
+layout(binding = 0) readonly buffer A  { uvec4 data_a[]; };
+layout(binding = 1) readonly buffer B  { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { uvec2 data_d[]; };
+
+shared uvec4 smem_b[N_COLS * 72u];
+shared float wg_v[N_COLS][8][16];
+shared int   wg_id[N_COLS][8][16];
+shared uint  wg_has_nan;
+
+// All 16 rows survive locally. Sort once before the eight-way merge.
+void main() {
+    const uint tid_l = gl_LocalInvocationID.x;
+    const uint sg_id = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint sub   = lane & 3u;
+    const uint b_vec_u4 = (p.batch_stride_b >> 7u) * 9u;
+    const float neg_inf = uintBitsToFloat(0xff800000u);
+
+    if (tid_l == 0u) {
+        wg_has_nan = 0u;
+    }
+    const uint total_u4 = N_COLS * 72u;
+    for (uint idx = tid_l; idx < total_u4; idx += 128u) {
+        const uint col = idx / 72u;
+        const uint rem = idx - col * 72u;
+        smem_b[idx] = data_b[col * b_vec_u4 + rem];
+    }
+    barrier();
+
+    float mine[N_COLS];
+    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+        mine[c] = neg_inf;
+    }
+
+    const uint row_base = gl_WorkGroupID.x * 128u + sg_id * 16u;
+
+    for (uint step = 0u; step < 16u; ++step) {
+        const uint row  = row_base + step;
+        const uint r_u4 = row * 68u;
+
+        float acc[N_COLS];
+        [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+            acc[c] = 0.0;
+        }
+
+        [[unroll]] for (uint g = 0u; g < 2u; ++g) {
+            const uint b_off = (g * 4u + (lane >> 2u)) * 9u;
+            const uint s_u4  = r_u4 + g * 2u;
+            const uint p_u4  = r_u4 + 4u + g * 32u;
+            const vec2 sc_p  = unpackHalf2x16(data_a[s_u4 + (lane >> 3u)][(lane >> 1u) & 3u]);
+            const float d_a  = ((lane & 1u) == 0u) ? sc_p.x : sc_p.y;
+            const uvec4 w0   = data_a[p_u4 + lane];
+            const uvec4 w1   = data_a[p_u4 + 16u + lane];
+
+            [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+                const uint s_off = c * 72u + b_off;
+                const float d_b  = unpackHalf2x16(smem_b[s_off][sub]).x;
+                const uvec4 xb0  = smem_b[s_off + 1u + 2u * sub];
+                const uvec4 xb1  = smem_b[s_off + 2u + 2u * sub];
+
+                int s = 0;
+                s += dotPacked4x8EXT(int(w0.x), int(xb0.x));
+                s += dotPacked4x8EXT(int(w0.y), int(xb0.y));
+                s += dotPacked4x8EXT(int(w0.z), int(xb0.z));
+                s += dotPacked4x8EXT(int(w0.w), int(xb0.w));
+                s += dotPacked4x8EXT(int(w1.x), int(xb1.x));
+                s += dotPacked4x8EXT(int(w1.y), int(xb1.y));
+                s += dotPacked4x8EXT(int(w1.z), int(xb1.z));
+                s += dotPacked4x8EXT(int(w1.w), int(xb1.w));
+                acc[c] += (float(s) * d_a) * d_b;
+            }
+        }
+
+        [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+            const float v = subgroupAdd(acc[c]);
+            if (isnan(v) && lane == 0u) atomicOr(wg_has_nan, 1u);
+            if (lane == step) mine[c] = isnan(v) ? neg_inf : v;
+        }
+    }
+
+    [[unroll]] for (uint c = 0u; c < N_COLS; ++c) {
+        float v = mine[c];
+        int id = int(row_base + lane);
+        [[unroll]] for (uint width = 2u; width <= 16u; width <<= 1u) {
+            [[unroll]] for (uint gap = width >> 1u; gap > 0u; gap >>= 1u) {
+                float other = subgroupShuffleXor(v, gap);
+                int oid = subgroupShuffleXor(id, gap);
+                bool want_best = ((lane & width) == 0u) == ((lane & gap) == 0u);
+                bool better = other > v || (other == v && oid < id);
+                if (better == want_best) { v = other; id = oid; }
+            }
+        }
+        wg_v[c][sg_id][lane]  = v;
+        wg_id[c][sg_id][lane] = id;
+    }
+
+    barrier();
+    if (sg_id < N_COLS) {
+        const uint c = sg_id;
+        uint ptr = 0u;
+        for (uint k = 0u; k < 16u; ++k) {
+            const bool valid    = (lane < 8u) && (ptr < 16u);
+            const float v       = valid ? wg_v[c][lane][ptr]  : neg_inf;
+            const int   id      = valid ? wg_id[c][lane][ptr] : 0x7fffffff;
+            const float best_v  = subgroupMax(v);
+            const int   cand_id = (v == best_v) ? id : 0x7fffffff;
+            const int   best_id = subgroupMin(cand_id);
+            if (valid && v == best_v && id == best_id) {
+                ptr++;
+            }
+            if (lane == 0u) {
+                const uint out_idx = c * (1940u * 16u) + gl_WorkGroupID.x * 16u + k;
+                data_d[out_idx] = uvec2((wg_has_nan != 0u && k == 0u) ? 0x7fc00000u : floatBitsToUint(best_v), uint(best_id));
+            }
+        }
+    }
+}
