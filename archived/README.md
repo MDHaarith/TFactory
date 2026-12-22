@@ -17,6 +17,7 @@ See [MANIFEST.tsv](MANIFEST.tsv) for the complete `1,476`-item move ledger (sour
 | [reports/slingshot_lab_aborts_20261222.tsv](reports/slingshot_lab_aborts_20261222.tsv) | All `12` reviewed/archived `*.abort*` sentinels. |
 | [reports/p1_guard_history.tsv](reports/p1_guard_history.tsv) | Summary of all `30` `~/.cache/q4xe/p1/guard_s*` diagnostic directories. |
 | [reports/chat_audit_2c06e94e.md](reports/chat_audit_2c06e94e.md) | Complete span-by-span audit (`pos 0–4934` messages + targeted run-136 raw `activity` items) of thread `2c06e94e-69b0-4751-b55a-a51135fe4cef`. |
+| [reports/raw_logs_audit_20261222.md](reports/raw_logs_audit_20261222.md) | Automated raw-log audit across all `2,409` files (`1,963` text files parsed, `0` skipped) in `~/.cache/q4xe/{archive,p1,slingshot_lab_build}` — exact `ErrorDeviceLost`, `GGML_ASSERT`, `DF2_DIVERGENCE`, `EQUIV_SUMMARY`, guard trips, `PREFILL`, `DECODE_SUMMARY`, `Logit cosine`, and Qwen3.5 eval times. |
 
 ## Archived Outside Git (`~/.cache/q4xe/archive/`)
 

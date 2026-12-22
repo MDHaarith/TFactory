@@ -3,7 +3,7 @@
 **Last updated:** `2026-12-22`  
 **Scope:** Full record of architecture work, shader sweeps, Kaggle jobs, speculative-decoding experiments, live-service debugging, failures, aborts, archived artifacts, and verified results across **Qwen3-0.6B**, **Qwen3.5-0.8B**, and **Qwen4-35B-A3B (`Q2_K`)** on Intel Iris Xe.  
 **Prior thread covered:** [Check the Session running QWEN 4 from opencode](t3-thread://v2/36aa9947-3fe9-4a10-b217-137f37c1d8df/2c06e94e-69b0-4751-b55a-a51135fe4cef) (runs `1`–`136`, continuing stopped OpenCode session `ses_d7084ab2fffeRGyX92f14gWrfh` / `witty-moon`).  
-**Companion docs:** [TEST_LOG.md](TEST_LOG.md) · [RSI.md](RSI.md) · [QWEN4_PERFORMANCE_PLAN.md](QWEN4_PERFORMANCE_PLAN.md) · [QWEN4_LAB_RESULTS.md](QWEN4_LAB_RESULTS.md) · [QWEN4_MOONSHOT_ANALYSIS.md](QWEN4_MOONSHOT_ANALYSIS.md) · [QWEN4_MOBIINFER_PLAN.md](QWEN4_MOBIINFER_PLAN.md) · [PROJECT_INTER_DIMENSIONAL_SLINGSHOT.md](PROJECT_INTER_DIMENSIONAL_SLINGSHOT.md) · [archived/README.md](archived/README.md) · [archived/MANIFEST.tsv](archived/MANIFEST.tsv) · [archived/reports/chat_audit_2c06e94e.md](archived/reports/chat_audit_2c06e94e.md)
+**Companion docs:** [TEST_LOG.md](TEST_LOG.md) · [RSI.md](RSI.md) · [QWEN4_PERFORMANCE_PLAN.md](QWEN4_PERFORMANCE_PLAN.md) · [QWEN4_LAB_RESULTS.md](QWEN4_LAB_RESULTS.md) · [QWEN4_MOONSHOT_ANALYSIS.md](QWEN4_MOONSHOT_ANALYSIS.md) · [QWEN4_MOBIINFER_PLAN.md](QWEN4_MOBIINFER_PLAN.md) · [PROJECT_INTER_DIMENSIONAL_SLINGSHOT.md](PROJECT_INTER_DIMENSIONAL_SLINGSHOT.md) · [archived/README.md](archived/README.md) · [archived/MANIFEST.tsv](archived/MANIFEST.tsv) · [archived/reports/chat_audit_2c06e94e.md](archived/reports/chat_audit_2c06e94e.md) · [archived/reports/raw_logs_audit_20261222.md](archived/reports/raw_logs_audit_20261222.md)
 
 ---
 
@@ -112,7 +112,7 @@
 |---|---|---|---:|---:|---:|---:|---:|
 | `q2_slm_r16_m2_fm0.spv` | `DEEP_Q2GRP` (`Q2_ROWS=32, sg=8`) | `q2_2d_nofm_r8_m4k4` | `1,834 → 1,092` (**-40.5%**) | `752,382 → 524,860` (**-30.2%**) | `0 / 0 B` | `0.000e+00` | `grp_bench` `406.1 → 288.9 us` (**-28.9%**, min `204.4 us`) |
 | `q3_slm_r16_m2.spv` | `DEEP_Q3GRP` (`Q3_ROWS=32, sg=8`) | `q3_2d_r32_m2k4` | `2,052 → 1,310` (**-36.2%**) | `979,192 → 832,392` (**-15.0%**) | `0 / 0 B` | `0.000e+00` | `grp_bench` `395.5 → 357.3 us` (**-9.7%**) |
-| `topk_moe_1r16.spv` | `DEEP_TOPK_MOE` (`sg=16`) | Upstream `topk_moe_256` (`sg=32`) | `3,441 → 461` (**-86.6%**) | `96,733 → 29,184` (**-69.8%**) | **`139 → 0` / `2,048 → 0 B`** | `3.02e-08`, `id_bad=0` | `topk_bench` `115.52 → 34.27 us` (**`3.37×`**; `4.62 → 1.37 ms`/verify) |
+| `topk_moe_1r16.spv` | `DEEP_TOPK_MOE` (`sg=16`, `Regs=93`) | Upstream `topk_moe_256` (`sg=32`) | `3,441 → 461` (**-86.6%**) | `96,733 → 29,184` (**-69.8%**) | **`139 → 0` / `2,048 → 0 B`** | `3.02e-08`, `id_bad=0` | `topk_bench` `115.52 → 34.27 us` (min `31.09`; vs `fast16` `38.33 us`, `40×: 1.53 → 1.37 ms`; **`3.37×`** vs upstream) |
 | `q4_ver_v4.spv` | `DEEP_Q4V` (`ROWS=16, sg=8, WIDE_K=1`) | Stock `Q4_K` / `v3` | — | — | `0` | `0.000e+00` | **`40.9 GB/s` med / `44.1 GB/s` min** on `32768×2048` |
 | `q3_ver_v3.spv` | `DEEP_Q3V` (`sg=16, r16`) | Stock `data_a_packed16` | — | — | `0` | verified | Beat `sg=8` (`304.9 vs 356.7 us` on `2048×4096`; `65.6 vs 81.5 us` on `2048×512`) |
 | `q3_vsm_v4_r4s4.spv` | `DEEP_Q3V_SM` (`ROWS=4, sg=8`) | `r8s2` | — | — | `0` | verified | **`-19.9%`** norm in `prof-b4-new` (`3.61 → 2.89 ms`) |
@@ -154,8 +154,8 @@
 |---|---|---:|---:|---:|---:|---:|---|
 | `XEDRAFT1` CPU | `kaggle_draft/` | `MLP f32`, `2.33 MB`, 4K | `0.179 ms` | `0.151 / 0.182` | `7.56% / 65.5%` | `2.35% / 85.4%` | Valid |
 | `XEDRAFT1` T4 | `kaggle_draft_t4/` (2× T4, `105.7 s`) | `MLP f32`, `2.33 MB`, 4K | `0.179 ms` | `0.175 / 0.211` | `10.50% / 65.3%` | `3.27% / 84.7%` | Valid (`ord1-b4`: `12.58 TPS`, `E=1.045`) |
-| `XEDRAFT2` T4 | `kaggle_draft_v2/` (2× T4, `503.9 s`) | `MLP i8`, `7.87 MB`, 16K | — | `0.241 / 0.258` | `14.45% / 66.9%` | `4.45% / 86.6%` | Valid |
-| **`XEDRAFT3` T4** | `kaggle_draft_v3/` (2× T4, `1,095.1 s`) | `2L RoPE i8`, `10.39 MB`, 32K | — | **`0.302 / 0.310`** | **`22.34% / 67.7%`** | **`8.06% / 86.1%`** | **`BEST_CPU_DRAFT.bin`** |
+| `XEDRAFT2` T4 | `kaggle_draft_v2/` (2× T4, `503.9 s`) | `MLP i8`, `7.87 MB`, 16K | `0.99 ms` | `0.241 / 0.258` | `14.45% / 66.9%` | `4.45% / 86.6%` | Valid (`+0.00015` nats i8, `10/10` parity `2.44e-06`) |
+| **`XEDRAFT3` T4** | `kaggle_draft_v3/` (2× T4, `1,095.1 s`) | `2L RoPE i8`, `10.39 MB`, 32K | `4.09 ms` (`~3.4 ms` inc) | **`0.302 / 0.310`** | **`22.34% / 67.7%`** | **`8.06% / 86.1%`** | **`BEST_CPU_DRAFT.bin`** |
 
 ### B. Kaggle DFlash2 `Q2_K`-Alignment Pipeline (`mdhaarith/slingshot-qwen4-dflash2-dual-t4`, 2× T4)
 
@@ -227,7 +227,14 @@ All final runs used `q2_slm_r16_m2_fm0`, `q3_slm_r16_m2`, `topk_moe_1r16`, `q2_v
 7. **Unresolved Qwen3.5 `token 248320` NaN regression (fixed):** `xe_use_lm_align >= 1024` misaligned `wq` vs `wk/wv` in QKV triples; fixed by raising threshold to `>= 8192` + Pass 2 guard.
 8. **Live service memory throttling (`20-slingshot.conf`):** Unit ran at `15.9–16.1G` near `MemoryHigh=16G` (`127.8M` swap peak, `high 11854` events) with `--load-mode mmap --cache-ram 512`, adding ~`20 ms/round` vs `slingshot_lab` (`170.9 vs 150.9 ms/round`).
 9. **Historical `p1/guard_s*` failures:** `27` historical `guard_s*` dirs archived (summary in [archived/reports/p1_guard_history.tsv](archived/reports/p1_guard_history.tsv)). `guard_s7` & `guard_s24_record` remain in `~/.cache/q4xe/p1/` because `slingshot_lab/test_gpu_guard.py` replays their CSVs; `guard_s25_longctx` remains as the passed serial `15K` needle baseline.
-10. **Open release gates (`PROJECT_INTER_DIMENSIONAL_SLINGSHOT.md` §9):** Sustained `40 TPS` through `20K` context, `100` fresh PPS, `15K` full needle retrieval (was partial), `20K` populated continuation (only `512` tokens ingested), and sampled-chat rejection sampling qualification are all **OPEN**.
+10. **Full raw-log audit across `2,409` files (`1,963` text files parsed, `0` skipped; [raw_logs_audit_20261222.md](archived/reports/raw_logs_audit_20261222.md)):**
+    - **`vk::Queue::submit: ErrorDeviceLost` (`10` files, `archive/p1_logs_20261222/`):** `ab_p_no_smart_q264.log`, `ab_p_q6_base_A.log`, `ab_p_sm_r1s8.log`, `ab_p_sm_r2s4.log`, `nr10240_stk.log`, `nr15360_safe.log`, `nr15360_stk.log`, `nr15k_fa8.log`, `nr5k_fa8.log` (after `47.16 PPS` prefill), `v3sw_pack_u4.log` (`getQueryPoolResults`).
+    - **`GGML_ASSERT` (`4` files, `archive/p1_logs_20261222/`):** `qsa_512_c8_{noqsa,qsa}.log` (`llama-batch.cpp:823: n_ubatch > n_keep_tail`), `sc0_experts.log` (`xe-vulkan.cpp:9891: z->op==GGML_OP_GLU`), `guard_s5/qsa_512_maskopt_64.output.log` (`ggml-vulkan-common.h:303: parameter_count == descriptor_buffer_infos.size()`).
+    - **`EQUIV_SUMMARY` (`68` total: `13 PASS`, `55 FAIL`):** mismatch positions `518` (`24`), `512` (`11`), `527` (`8`), `521` (`7`), `513` (`5`); widths `3` (`16`), `7` (`11`), `4` (`8`), `1` (`6`), `5` (`5`), `6` (`5`), `2` (`4`).
+    - **`DF2_DIVERGENCE` (`6` raw logs):** `index=11` (`14204 vs 6557`, `×2`, fixed by disabling `Q2V_8K/512`), `index=15` (`36337 vs 43447`, `×2`), `index=24` (`10480 vs 2972`, `×2`). Also `ord1-b4-1797879163212010688` exited `rc=1` (`ERROR: gold header, length or prompt mismatch`).
+    - **`token 248320` abort (`2` files):** `storychat.err` & `storysafe.err` (`common.cpp:2309`).
+    - **Peak raw-log records:** `PREFILL` (`370` records): **`88.26 PPS`** @ `n=512` (`smart_b8.log`, `next=2958`, `rs=7`), `87.02 PPS` (`gdnwy_base_unprof.log`), `83.91 PPS` (`fm0_p1.log`, `next=10300`), **`35.23 PPS`** @ `n=15,360` (`nr15360_fa8pre_c256.log`, serial `7.55 TPS`); `DECODE_SUMMARY` (`32`): `14.59 TPS` (`bc_cp_smart_w7.log`, `w=7, mis=0`); `Logit cosine` (`13` checks): `0.995268–0.999917` (all top-1 exact); `build_logs_20261222/`: `15/15` clean (`0` error lines); `llama-server` eval times (`252`): peak **`94.02 TPS`** (`final08Edit.log`).
+11. **Open release gates (`PROJECT_INTER_DIMENSIONAL_SLINGSHOT.md` §9):** Sustained `40 TPS` through `20K` context, `100` fresh PPS, `15K` full needle retrieval (was partial), `20K` populated continuation (only `512` tokens ingested), and sampled-chat rejection sampling qualification are all **OPEN**.
 
 ---
 
