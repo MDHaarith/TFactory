@@ -1,0 +1,167 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Weights { uint weights[]; };
+layout(binding = 1, std430) readonly buffer Activations { uint activations[]; };
+layout(binding = 2, std430) writeonly buffer Output { float output_values[]; };
+layout(binding = 3, std430) readonly buffer Fuse0 { float fuse0[]; };
+layout(binding = 4, std430) readonly buffer Fuse1 { float fuse1[]; };
+#if Q_BITS == 2 || Q_BITS == 3
+#define ROUTED
+layout(binding = 5, std430) readonly buffer Ids { int ids[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint ncols, stride_a, stride_b, stride_d;
+    uint batch_stride_a, batch_stride_b, batch_stride_d;
+    uint fusion_flags;
+#ifdef ROUTED
+    uint nei0, ne11, expert_i1, nbi1;
+#endif
+} p;
+
+const uint BIAS0 = 1u;
+const uint BIAS1 = 2u;
+const uint SCALE0 = 4u;
+const uint SCALE1 = 8u;
+const uint WEIGHT_SCALE = 16u;
+const uint WEIGHT_SCALE_VEC = 32u;
+const uint WEIGHT_SCALE_2D = 64u;
+
+#if Q_BITS == 2
+const uint BLOCK_BYTES = 84u;
+#elif Q_BITS == 3
+const uint BLOCK_BYTES = 110u;
+#elif Q_BITS == 4
+const uint BLOCK_BYTES = 144u;
+#elif Q_BITS == 6
+const uint BLOCK_BYTES = 210u;
+#endif
+
+uint byte_at(uint offset) {
+    return bitfieldExtract(weights[offset / 4u], int((offset % 4u) * 8u), 8);
+}
+
+float half_at(uint offset) {
+    return unpackHalf2x16(weights[offset / 4u])[(offset / 2u) % 2u];
+}
+
+uvec4 load_quants(uint address, bool shifted) {
+    uint word = address / 4u;
+    uvec4 lo = uvec4(weights[word], weights[word + 1u], weights[word + 2u], weights[word + 3u]);
+    // Odd Q3_K and Q6_K blocks start two bytes into an aligned word.
+    if (shifted) {
+        uvec4 hi = uvec4(lo.yzw, weights[word + 4u]);
+        return (lo >> 16u) | (hi << 16u);
+    }
+    return lo;
+}
+
+int dot16(ivec4 a, ivec4 b) {
+    return dotPacked4x8EXT(a.x, b.x) + dotPacked4x8EXT(a.y, b.y) +
+           dotPacked4x8EXT(a.z, b.z) + dotPacked4x8EXT(a.w, b.w);
+}
+
+float dot_block(uint address, bool shifted, uint lane, uint activation) {
+    // Each lane handles one 16-value scale group of a 256-value K block.
+    // A staged Q8_1 x4 block has four scale/sum pairs, then 32 packed words.
+    uint b = activation + (lane / 8u) * 36u;
+    float d_b = unpackHalf2x16(activations[b + (lane % 8u) / 2u]).x;
+    uint q_b = b + 4u + (lane % 8u) * 4u;
+    ivec4 qs_b = ivec4(activations[q_b], activations[q_b + 1u],
+                       activations[q_b + 2u], activations[q_b + 3u]);
+    uint half_block = lane / 8u;
+    uint plane = (lane % 8u) / 2u;
+    uint stripe = (lane % 2u) * 16u;
+#if Q_BITS == 2
+    uvec4 qs = load_quants(address + 16u + half_block * 32u + stripe, false);
+    qs = (qs >> (plane * 2u)) & 0x03030303u;
+    uint scale = byte_at(address + lane);
+    vec2 dm = unpackHalf2x16(weights[address / 4u + 20u]);
+    int sum_d = dot16(ivec4(qs), qs_b) * int(scale & 15u);
+    int sum_m = dot16(ivec4(int(scale >> 4u) * 0x01010101), qs_b);
+    return d_b * (dm.x * float(sum_d) - dm.y * float(sum_m));
+#elif Q_BITS == 3
+    uvec4 qs = load_quants(address + 32u + half_block * 32u + stripe, shifted);
+    uvec4 high = load_quants(address + stripe, shifted);
+    qs = ((qs >> (plane * 2u)) & 0x03030303u) |
+         (((high >> (lane / 2u)) & 0x01010101u) << 2u);
+    // Bias and unbias around the subtraction to keep carries within each byte.
+    qs = ((qs ^ 0x80808080u) - 0x04040404u) ^ 0x80808080u;
+    uint lo = byte_at(address + 96u + lane % 8u) >> (4u * (lane / 8u));
+    uint hi = byte_at(address + 104u + lane % 4u) >> (2u * (lane / 4u));
+    int scale = int((lo & 15u) | ((hi & 3u) << 4u)) - 32;
+    return d_b * (half_at(address + 108u) * float(scale)) * float(dot16(ivec4(qs), qs_b));
+#elif Q_BITS == 4
+    // Adjacent groups of 32 share the low and high nibbles of a stripe.
+    uint group = lane / 2u;
+    uvec4 packed = load_quants(address + 16u + (group / 2u) * 32u + stripe, false);
+    ivec4 q = ivec4((packed >> (4u * (group & 1u))) & 0x0f0f0f0fu);
+    uint sc = byte_at(address + 4u + plane);
+    uint mn = byte_at(address + 8u + plane);
+    uint extra = byte_at(address + 12u + plane);
+    uint scale = group < 4u ? sc & 63u : (extra & 15u) | ((sc >> 2u) & 48u);
+    uint minimum = group < 4u ? mn & 63u : (extra >> 4u) | ((mn >> 2u) & 48u);
+    vec2 dm = unpackHalf2x16(weights[address / 4u]) * vec2(scale, minimum);
+    // Both lanes share the Q8_1 sum, so each subtracts half the correction.
+    float s = unpackHalf2x16(activations[b + plane]).y;
+    return d_b * dm.x * float(dot16(q, qs_b)) - dm.y * (s * 0.5);
+#elif Q_BITS == 6
+    uvec4 lo = load_quants(address + half_block * 64u + (plane % 2u) * 32u + stripe, shifted);
+    uvec4 hi = load_quants(address + 128u + half_block * 32u + stripe, shifted);
+    uvec4 qs = ((lo >> ((plane / 2u) * 4u)) & 0x0F0F0F0Fu) |
+               (((hi >> (plane * 2u)) & 0x03030303u) << 4u);
+    qs = ((qs ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    uint scale_addr = address + 192u + lane;
+    int scale = bitfieldExtract(int(weights[scale_addr / 4u]), int((scale_addr % 4u) * 8u), 8);
+    return d_b * (half_at(address + 208u) * float(scale)) * float(dot16(ivec4(qs), qs_b));
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint blocks = p.ncols / 256u;
+    uint weight_block = row * blocks;
+    uint activation = 0u;
+    uint output_index = row;
+    uint scale_index = row;
+#ifdef ROUTED
+    uint slot = gl_WorkGroupID.y;
+    int expert = ids[slot + p.expert_i1 * p.nbi1];
+    output_index += slot * p.stride_d + p.expert_i1 * p.batch_stride_d;
+    if (expert == -1) {
+        if (lane == 0u) output_values[output_index] = 0.0;
+        return;
+    }
+    weight_block += uint(expert) * (p.batch_stride_a / 256u);
+    activation = ((slot % p.ne11) * p.stride_b + p.expert_i1 * p.batch_stride_b) / 128u * 36u;
+    scale_index = (p.fusion_flags & WEIGHT_SCALE_2D) != 0u ? uint(expert) * p.stride_d + row : uint(expert);
+#endif
+
+    float sum = 0.0;
+    // Rows start on a 32-bit boundary; split even and odd blocks so the
+    // compiler can fold the alignment fixup into the respective loads.
+    for (uint block = 0u; block < blocks; block += 2u) {
+        sum += dot_block((weight_block + block) * BLOCK_BYTES, false, lane, activation + block * 72u);
+        sum += dot_block((weight_block + block + 1u) * BLOCK_BYTES, true, lane, activation + (block + 1u) * 72u);
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0u) {
+        if ((p.fusion_flags & WEIGHT_SCALE) != 0u) {
+            sum *= fuse0[(p.fusion_flags & WEIGHT_SCALE_VEC) != 0u ? scale_index : 0u];
+        }
+#ifndef ROUTED
+        if ((p.fusion_flags & BIAS0) != 0u) sum += fuse0[row];
+        if ((p.fusion_flags & BIAS1) != 0u) sum += fuse1[row];
+#else
+        if ((p.fusion_flags & BIAS0) != 0u) sum += fuse0[uint(expert) * p.stride_d + row];
+        if ((p.fusion_flags & SCALE0) != 0u) sum *= fuse0[slot];
+        if ((p.fusion_flags & SCALE1) != 0u) sum *= fuse1[slot];
+#endif
+        output_values[output_index] = sum;
+    }
+}

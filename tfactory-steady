@@ -1,0 +1,62 @@
+#!/usr/bin/python3
+"""Run TFactory with a temporary Iris Xe ceiling for sustained inference."""
+import subprocess
+import sys
+from pathlib import Path
+
+# Only the fixed sysfs operations run as root. EOF restores clocks even if
+# the unprivileged launcher is killed. Never raise a preexisting lower cap.
+GUARD = r'''
+set -eu
+cd /sys/class/drm/card1/gt/gt0
+test "$(cat ../../device/vendor)" = 0x8086
+exec 9<rps_max_freq_mhz
+flock -n 9 || exit 1
+old=$(cat rps_max_freq_mhz)
+boost=$(cat rps_boost_freq_mhz)
+test "$(cat rps_min_freq_mhz)" -le 800
+restore() {
+    if [ "$old" -gt 800 ] && [ "$(cat rps_max_freq_mhz)" = 800 ]; then
+        echo "$old" >rps_max_freq_mhz
+    fi
+    if [ "$boost" -gt 800 ] && [ "$(cat rps_boost_freq_mhz)" = 800 ]; then
+        echo "$boost" >rps_boost_freq_mhz
+    fi
+}
+trap restore EXIT
+trap 'exit 1' HUP TERM
+trap '' INT
+if [ "$boost" -gt 800 ]; then echo 800 >rps_boost_freq_mhz; fi
+if [ "$old" -gt 800 ]; then echo 800 >rps_max_freq_mhz; fi
+echo ready
+read -r ignored || :
+'''
+
+
+def main():
+    if sys.argv[1:] == ["--help"]:
+        print("tfactory-steady [chat|serve] [tfactory options]\n"
+              "Temporarily cap Iris Xe at 800 MHz system-wide. Requires sudo.\n"
+              "Use Power Saver for the tested 13.5 W configuration.")
+        return 0
+    exe = Path(__file__).resolve().parent / "build" / "tfactory"
+    if not exe.is_file():
+        sys.exit("Build TFactory first.")
+    subprocess.run(["sudo", "-v"], check=True)
+    with subprocess.Popen(["sudo", "-n", "/bin/sh", "-c", GUARD],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as guard:
+        if guard.stdout.readline().strip() != "ready":
+            sys.exit("Could not apply Iris Xe ceiling. Check GPU path and other sessions.")
+        try:
+            return subprocess.call([exe, *sys.argv[1:]])
+        finally:
+            guard.stdin.close()
+            if guard.wait():
+                print("Check GPU clock restoration.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

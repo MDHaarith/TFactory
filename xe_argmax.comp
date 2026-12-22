@@ -1,0 +1,105 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint STAGE = 0u;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer InA     { float in_a[];     };
+layout(binding = 1) readonly  buffer InIdx   { uint  in_idx[];   };
+layout(binding = 2) writeonly buffer OutVal  { float out_val[];  };
+layout(binding = 3) writeonly buffer OutIdx  { uint  out_idx[];  };
+
+layout(push_constant) uniform PushConstants {
+    uint ncols;
+    uint nparts;
+    uint row_stride_f;
+    uint part_stride;
+};
+
+shared float s_val[8];
+shared uint  s_idx[8];
+
+void reduce_wg(float best_v, uint best_i, out float out_v, out uint out_i) {
+    const uint sg = gl_LocalInvocationID.x >> 5;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+
+    const float sg_max = subgroupMax(best_v);
+    const uint cand_i = (best_v == sg_max) ? best_i : 0xffffffffu;
+    const uint sg_min_i = subgroupMin(cand_i);
+    if (lane == 0u) {
+        s_val[sg] = sg_max;
+        s_idx[sg] = sg_min_i;
+    }
+    barrier();
+
+    if (sg == 0u) {
+        float fv = (lane < 8u) ? s_val[lane] : -3.402823466e+38f;
+        uint  fi = (lane < 8u) ? s_idx[lane] : 0xffffffffu;
+        const float wmax = subgroupMax(fv);
+        const uint wmin = subgroupMin((fv == wmax) ? fi : 0xffffffffu);
+        out_v = wmax;
+        out_i = wmin;
+    } else {
+        out_v = 0.0f;
+        out_i = 0u;
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e+38f;
+    uint  best_i = 0xffffffffu;
+
+    if (STAGE == 0u) {
+        const uint part = gl_WorkGroupID.x;
+        const uint row  = gl_WorkGroupID.y;
+        const uint start = part * 1024u;
+        const uint end   = min(ncols, start + 1024u);
+        const uint base  = row * row_stride_f;
+
+        for (uint i = start + tid; i < end; i += 256u) {
+            const float v = in_a[base + i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+
+        float wmax;
+        uint  wmin;
+        reduce_wg(best_v, best_i, wmax, wmin);
+        if (tid == 0u) {
+            const uint p_idx = row * part_stride + part;
+            out_val[p_idx] = wmax;
+            out_idx[p_idx] = wmin;
+        }
+    } else {
+        const uint row  = gl_WorkGroupID.x;
+        if (nparts == 0u) {
+            if (tid == 0u) {
+                out_idx[row] = 0u;
+            }
+            return;
+        }
+        const uint base = row * part_stride;
+        for (uint p = tid; p < nparts; p += 256u) {
+            const float v = in_a[base + p];
+            const uint  i = in_idx[base + p];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+
+        float wmax;
+        uint  wmin;
+        reduce_wg(best_v, best_i, wmax, wmin);
+        if (tid == 0u) {
+            out_idx[row] = wmin;
+        }
+    }
+}

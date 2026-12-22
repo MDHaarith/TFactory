@@ -1,0 +1,75 @@
+#version 450
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer SkBuf   { vec4  sk_buf[];  };
+layout(binding = 1) readonly  buffer SkMLBuf { vec2  sk_ml[];   };
+layout(binding = 2) writeonly buffer DstBuf  { float dst_f[];   };
+
+layout(push_constant) uniform PushConstants {
+    uint KV;
+    uint split_k;
+    uint n_kv_heads;
+    float scale;
+    uint q_tok_stride_v4;
+    uint q_head_stride_v4;
+    uint k_tok_stride_v4;
+    uint k_head_stride_v4;
+    uint v_tok_stride_v4;
+    uint v_head_stride_v4;
+    uint m_stride_f16;
+    uint m_base_f16;
+    uint dst_tok_stride_f;
+    uint dst_head_stride_f;
+    uint n_kv_cache;
+    uint has_kv_rows_and_base;
+    uint dst_base_f;
+};
+
+void main() {
+    const uint qh   = gl_WorkGroupID.x;
+    const uint t    = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint n_qh = n_kv_heads * 4u;
+
+    float m_acc = -1.0e38f;
+    float l_acc = 0.0f;
+    vec4 o0_acc = vec4(0.0f);
+    vec4 o1_acc = vec4(0.0f);
+
+    const uint base_slot = (t * n_qh + qh) * split_k;
+
+    for (uint s = 0u; s < split_k; ++s) {
+        const uint slot = base_slot + s;
+        const vec2 ml = sk_ml[slot];
+        const float ms = ml.x;
+        const float ls = ml.y;
+        if (ls <= 0.0f) {
+            continue;
+        }
+        const uint sk_off = slot * 64u + lane * 2u;
+        const vec4 o0s = sk_buf[sk_off];
+        const vec4 o1s = sk_buf[sk_off + 1u];
+        if (l_acc <= 0.0f) {
+            m_acc  = ms;
+            l_acc  = ls;
+            o0_acc = o0s;
+            o1_acc = o1s;
+        } else {
+            const float m_new = max(m_acc, ms);
+            const float a_acc = exp2(m_acc - m_new);
+            const float a_s   = exp2(ms - m_new);
+            m_acc  = m_new;
+            l_acc  = l_acc * a_acc + ls * a_s;
+            o0_acc = o0_acc * a_acc + o0s * a_s;
+            o1_acc = o1_acc * a_acc + o1s * a_s;
+        }
+    }
+
+    const float inv_l = (l_acc > 0.0f) ? (1.0f / l_acc) : 0.0f;
+    const uint d_off = dst_base_f + t * dst_tok_stride_f + qh * dst_head_stride_f + lane * 8u;
+    const vec4 r0 = o0_acc * inv_l;
+    const vec4 r1 = o1_acc * inv_l;
+    dst_f[d_off + 0u] = r0.x; dst_f[d_off + 1u] = r0.y; dst_f[d_off + 2u] = r0.z; dst_f[d_off + 3u] = r0.w;
+    dst_f[d_off + 4u] = r1.x; dst_f[d_off + 5u] = r1.y; dst_f[d_off + 6u] = r1.z; dst_f[d_off + 7u] = r1.w;
+}

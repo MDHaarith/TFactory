@@ -318,3 +318,272 @@ GDN replay fusion (`XE_GDN_STATE` with `graph_optimize` pull eliminating 18 MiB 
 | HTTP, 16384 draft, three proposals, `temp=0`, `samplers=temperature`, thinking off | 512 | 59.20 | 95.62 | 353/471 | — |
 | HTTP, 16384 draft, three proposals, default chat (`temp=0.7`, `top_k=16;top_p=0.8;min_p;penalties;temperature`), thinking off | 512 | 58.00 | 91.24 | 341/509 | — |
 | HTTP, 16384 draft, three proposals, default chat (`reasoning_budget_tokens=768`), thinking on | 1536 | 41.11 | — | 898/1909 | — |
+
+## Qwen3.5 0.8B Q8_0 code-edit acceleration
+
+Use `tfactory serve --model ~/models/Qwen3.5-0.8B-Q8_0.gguf --draft-lookup --temp 0 --samplers temperature` for the measured sampling configuration. The same option works in chat. Omit the sampler overrides to retain the usual repetition controls. Lookup is optional. The launcher selects llama.cpp ngram-simple with an eight-token match and up to 32 proposed tokens, then draft-mtp on misses. The MTP proposal prefix defaults to 16384 plus the final 512 IDs. The verifier retains the full vocabulary. Use `--spec-ngram-simple-size-n` and `--spec-ngram-simple-size-m` to override match and proposal lengths. In this llama.cpp build the proposal length must be at least the match length for lookup to work.
+
+Single HTTP request per run, thinking disabled, 15,360 context, greedy decoding. The HTML edit prompt contained 616 tokens and requested changes to the title and background color. Both final runs produced 526 byte-identical output tokens, including an unrequested change to the visible heading. The edit was substantially a copy task. Timings exclude server startup.
+
+| Mode | Decode tok/s | Prompt tok/s | Prompt + decode s | Draft accepted | Peak package °C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lookup + MTP | 94.02 | 423.90 | 7.04 | 493/580 | 96 |
+| MTP only | 51.87 | 411.44 | 11.62 | 379/438 | 97 |
+
+Earlier edit tests with 32, 64 and 96 proposed tokens measured 89.76, 66.10 and 60.37 tok/s respectively. GPU clocks varied. The fresh 512-token coding prompt measured 54.23 tok/s before the GPU shortlist change, 52.90 after it, and 32.87 with lookup during a later power-limited run at 504 MHz average. No general generation gain established. The shortlist kernel retains unchanged per-lane maxima and alternates shared-memory banks. All eight CTests passed, including CPU logit comparisons across 36 positions spanning widths 1–8.
+
+## Full-vocabulary CPU sampling on Iris Xe
+
+TFactory builds a private llama-common library alongside its Vulkan backend.
+The AVX2 sampler scans all 248,320 target scores before passing either the
+first maximum (temperature alone at zero) or a candidate subset to the
+original top-k sampler. Top-k keeps ties and preserves token order. The
+reference path handles grammar, bias, reasoning budgets and probability
+requests. Set `TF_NO_FAST_SAMPLER=1` to disable the shortcut or
+`TF_XE_TRACE=1` to print the first compacted candidate count.
+
+Fresh single-request Qwen3.5-0.8B Q8_0 HTTP tests. Each generated 512 tokens
+with thinking disabled. Each used three MTP proposals with `--draft-vocab
+16384` unless indicated. No prompt lookup, prefix cache reuse or parallel
+requests. Context is allocated capacity. The code prompt had 59 tokens and
+the beginner game engine guide had 106. Rates exclude model loading and
+report prefill separately. GPU clocks and package power limits varied
+between runs, so the speed difference cannot be attributed to sampling alone.
+
+| Task and sampling | Context | Generation tok/s | Prefill tok/s | Accepted drafts | Peak °C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Code, original greedy | 15360 | 51.24 | 170.95 | 349/483 | 96 |
+| Code, AVX2 greedy | 15360 | 60.41 | 173.92 | 349/483 | 97 |
+| Code, AVX2 greedy | 32768 | 57.25 | 159.97 | 349/483 | 96 |
+| Guide, AVX2 greedy | 32768 | 45.17 | 252.17 | 303/621 | 96 |
+| Code, four proposals, AVX2 greedy | 32768 | 50.10 | 170.50 | 367/573 | 96 |
+| Code, chat defaults, seed 42, power limited | 32768 | 29.29 | 171.30 | 342/506 | 96 |
+| Code, chat defaults, seed 42, cooled | 32768 | 54.83 | 175.93 | 342/506 | 96 |
+| Code, AVX2 greedy repeat | 32768 | 60.34 | 168.80 | 349/483 | 96 |
+
+The three optimized three-proposal greedy code outputs matched the original
+byte for byte. The two default chat code outputs also matched each other.
+The GPU averaged 465 MHz during the hot chat run and 1062 MHz after cooling.
+The four-proposal text differed starting at byte 1591. A separate 160-token
+temperature 0.7 guide check without MTP matched byte for byte with the fast
+sampler enabled and disabled (seed 42).
+
+To use the 32K greedy configuration in chat, run
+`tfactory chat --model ~/models/Qwen3.5-0.8B-Q8_0.gguf -c 32768 --draft-vocab 16384 --temp 0 --samplers temperature`.
+This skips repetition penalties. Remove the last two options for regular chat.
+
+## Paired Q8 projections and single-candidate MTP
+
+Single fresh 59-token coding prompt, 512 generated tokens, Qwen3.5-0.8B
+Q8_0, 32,768 context capacity, three draft tokens, 16,384 draft prefix,
+no lookup, thinking disabled. The chat runs used seed 42 and temperature
+0.7. Each retained configuration reproduced the corresponding earlier
+greedy or chat output byte for byte. Timing varies with thermal conditions.
+
+| Configuration | Generation tok/s | Prefill tok/s | Draft accepted | Mean GPU MHz | Peak °C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original greedy, same session | 59.26 | 169.82 | 349/483 | 1173 | 97 |
+| Paired projections, greedy | 59.47 | 120.72 | 349/483 | 1029 | 96 |
+| Paired + top-1, greedy | 58.58 | 171.85 | 349/483 | 991 | 96 |
+| Paired + top-1, greedy after cooling | 60.01 | 162.01 | 349/483 | 1043 | 97 |
+| Paired + top-1, chat | 53.94 | 178.27 | 342/506 | 900 | 96 |
+| Paired + top-1, chat after cooling | 57.00 | 174.70 | 342/506 | 1080 | 97 |
+
+The paired GPU kernel bypasses the tile loop at width 1024. The MTP backend
+selects a single candidate when drafting deterministically with no confidence
+threshold. The target retains all 248,320 logits. Set `TF_XE_DRAFT_TOP10=1`
+to restore ten backend candidates. Probabilistic and confidence-based drafts
+retain the original ten. The earlier 32K greedy peak of 60.34 remains higher.
+The cooled chat measurement rose from 54.83 to 57.00 with a small change in
+mean GPU clock. More repeats would be needed to isolate the effect of code.
+
+Discarded experiments included a single-subgroup row reduction (52.58 tok/s)
+and an adaptive draft cutoff (59.52 greedy at 0.60, 59.42 chat at 0.35).
+The adaptive cutoff changed the text, including repeated color entries.
+An 8192 draft prefix gave 54.81 tok/s with 337 of 519 proposals accepted.
+
+
+## 9. Iris Xe 32K Single-Prompt Qwen3.5-0.8B Q8_0 Optimization Pass (Full Vocab, `-np 1`)
+
+### Changes Implemented
+1. **GDN Recurrent Convolution & Store Fusion:**
+   - Added [`xe_gdn_conv_silu_replay.comp`](xe_gdn_conv_silu_replay.comp) and `xe_prepare_conv_replay` / `xe_dispatch_conv_replay` in [`xe_decode.cpp`](xe_decode.cpp) / [`xe_decode.cmake`](xe_decode.cmake), fusing `CONCAT + CPY + TRANSPOSE + CONT + SSM_CONV + SILU` into a single pass across all 18 GDN layers.
+   - Added [`xe_gdn_store.comp`](xe_gdn_store.comp) and `xe_dispatch_gdn_store` (`xe_decode.cpp`) to coalesce the four per-layer `cache_sp{k,v,gb}` `CPY` dispatches into one dispatch (`CPY` count reduced `72 -> 18` in verify graphs).
+2. **Draft `PAD` Bypass & Target Backend-Sampling `PAD` + Argmax Optimization:**
+   - Extended `xe_maybe_skip_draft_pad` / `xe_remap_draft_logits_src` (`xe_decode.cpp`) to skip `GGML_OP_PAD` when consumers are draft `TOP_K` (`<= 16`) or target `ARGMAX` + `GET_ROWS` (`-bs`), cutting target `PAD` (`~235 us -> 0` GPU work).
+   - Added 2-stage multi-WG [`xe_argmax.comp`](xe_argmax.comp) (`256`-wide Stage 0 + Stage 1 with `required_subgroup_size = 32`), wired via `xe_dispatch_argmax` (`GGML_OP_ARGMAX`).
+3. **Iris Xe `HSK=256, HSV=256, GQA=4` Flash-Attention Decode:**
+   - Added [`xe_fa_decode_256.comp`](xe_fa_decode_256.comp) and [`xe_fa_reduce_256.comp`](xe_fa_reduce_256.comp) (`required_subgroup_size = 32`, `shQ` in SLM, `kv_rows` support for `kv_unified=true`, `split_k = 1` for `KV <= 256` and `8..64` for `KV > 256`).
+4. **SLM Activation Caching in `xe_swiglu.comp`, `xe_q8.comp`, and `xe_qkv.comp`:**
+   - Reduced [`xe_swiglu.comp`](xe_swiglu.comp) from `512` threads/WG (`32` subgroups) to `128` threads/WG (`8` subgroups, `4` rows/subgroup) with cooperative `smem_b` SLM caching for `N_COLS > 1` (`XE_Q8_SWIGLU` `n=4` verify dropped from `436.9 us -> 261.2-308.5 us`).
+   - Added `constant_id`-sized `smem_b` SLM caching in [`xe_q8.comp`](xe_q8.comp) (`K_PAIRS != 0`, `stride_d <= 32768`: `m=8192` `n=4` dropped from `460.8 us -> 301.6-385.1 us`, while leaving `lm_head m=248320` streaming and `K_PAIRS=0` with 16B SLM) and [`xe_qkv.comp`](xe_qkv.comp).
+5. **Deferred MTP Catch-up Fusion (`XeSampling.cmake`):**
+   - Patched `common_speculative_impl_draft_mtp` in [`XeSampling.cmake`](XeSampling.cmake) to defer decode `process()` catch-up batches (`1..8` tokens) and fuse them with `DRAFT_0` (`[t_0..t_{m-1}, dp.id_last]`, `logits[m]=true`) while unmasking `ctx_dft` `h_nextn` extraction (`masked = false`), eliminating `ctx_dft` catch-up submissions (`prof_round`: `proc_catchup` `count=35 -> 1`). Toggleable via `TF_XE_NO_DEFER_CATCHUP=1`.
+
+### Verified Results (`~/models/Qwen3.5-0.8B-Q8_0.gguf`, full `248,320` target vocab, `-c 32768 --draft-vocab 16384`, `-np 1`)
+
+| Benchmark | Conditions | Sustained TPS | `tg_3s` Peak | PP (tok/s) | Accepted / Drafted | Mean GPU / Power / Peak Temp |
+|---|---|---:|---:|---:|---:|---|
+| Baseline `base_check` (`code08.sh`, `512` tok) | `52°C` start, `19.0W` | `65.11` | `71.91` | — | — | `1082 MHz`, `19.0W` |
+| **Final `code08.sh` (`512` tok)** | `54°C` start, `19.0W` | **`66.15`** | **`73.84`** (`0-3s`) | `175.23` | `348/486` (`71.6%`) | `924 MHz` mean (`1150-1350 MHz` active), `19.0W`, `97.0°C` |
+| **Final `code08.sh` (`256` tok, warm)** | `59°C` start, `13.5W` PL | **`70.47`** | **`72.28`** | `175.66` | `180/222` (`81.1%`) | `1117 MHz`, `13.5W`, `95.0°C` |
+| **Final `code08.sh` (`1024` tok sustained)** | `56°C` start, `19.0->16.9W` | **`61.37`** | **`73.77`** (`0-3s`) | `167.02` | `687/1007` (`68.2%`) | `1071 MHz`, `16.875W` end, `97.0°C` |
+| **Final `normalcode.sh` (`512` tok, `temp=0.7`)** | `54°C` start, `19.0W` | **`62.39`** | **`72.47`** (`0-3s`) | `175.84` | `341/509` (`67.0%`) | `989 MHz`, `19.0W`, `97.0°C` |
+| Long-context `sweep08.py` (`9,241`-tok code prompt, `256` gen) | `66.6s` prefill, `13.5W` PL | `17.00` | `18.37` | `138.72` | `121/398` (`30.4%`) | `751 MHz`, `13.5W`, `86.0°C` |
+
+- **Test Suite (`ctest --test-dir build --output-on-failure`):** `10/10` passed (`41.71s`, `xe_candidates` through `xe_qwen35_batch`).
+- **Correctness / Parity:** Greedy 512-token output (`build/final_code512.out`, `1639` chars) is 100% byte-identical to baseline `build/base_check.out`; sampled `normalcode.sh` (`128` tok) and greedy `code08.sh` (`64` tok) verified byte-identical with deferred catch-up on vs `TF_XE_NO_DEFER_CATCHUP=1`.
+- **Thermal / Power Note:** i5-1155G7 Iris Xe hits `95–97°C` within `~3s` under sustained 100% GPU decode, stepping PL1 down from `19.0W` to `13.5W–16.875W` (`~54.7–63.9 t/s` post-3s `tg_3s` vs `~72.5–73.8 t/s` initial 3s burst).
+
+---
+
+## 10. Iris Xe 32K Long-Context & Agentic Tool-Use Optimization Pass (`Qwen3.5-0.8B-Q8_0`, `-np 1`)
+
+### Root Causes Profiled (`GGML_VK_PERF_LOGGER=1`, `3,480`-token prompt)
+- Mesa ANV on Tiger Lake GT2 reports `matrix cores: none` (`coopmat_support = false`), disabling llama.cpp's `xe_fa_opt` and falling back to scalar `flash_attn.comp` (`disable_subgroups = true`, `Br = 8`, `shmem_staging = 0`, no GQA folding) at `12–29 GFLOPS/s` (`544.3 ms`/layer at `KV=3584`), causing `66–102 s` prefill that thermally saturated the laptop before decode.
+- `xe_fa_decode_256.comp` (`SIMD32`) spilled registers for `N_TOK = 2..4` (`~70` scalar regs vs `32`-reg SIMD32 budget) and rejected compute-graph `q`/`dst` tensors when `offset % 16 != 0`.
+- `xe_q8.comp` restricted `smem_b` SLM caching to `stride_d <= 32768`, forcing `lm_head` (`m=248320, n=3..4`) to stream `data_b` from global memory (`23–29 ms`).
+- `XeSampling.cmake` `xe_flush_deferred()` could flush stale deferred tokens from a prior request after `slot.mem.seq_rm(0, -1)` cleared `ctx_dft` (`cache_prompt=false`), triggering an M-RoPE position mismatch (`HTTP 500`).
+
+### Changes Implemented
+1. **Custom Iris Xe `HSK=256, HSV=256, GQA=4` Prefill FlashAttention ([`xe_fa_prefill_256.comp`](xe_fa_prefill_256.comp)):**
+   - Added `SIMD16`, `512`-thread (`BT = 8` tokens × `4` Q heads = `32` Q-rows sharing `shK`/`shV`, `BC = 16`, `f16vec4` Q*K, `exp2` via `LOG2E`, causal block skip via `subgroupAny`, 4-byte `q`/`dst` alignment via `q_base_f`/`dst_base_f`, and `split_k` fallback for `N = 5..79`). Toggleable via `TF_NO_XE_FA_256_PREFILL=1`.
+2. **Spill-Free `SIMD16` Multi-Token FA256 Decode & 4B Alignment ([`xe_fa_decode_256.comp`](xe_fa_decode_256.comp), [`xe_fa_reduce_256.comp`](xe_fa_reduce_256.comp)):**
+   - Switched `N_TOK = 2..4` in [`xe_fa_decode_256.comp`](xe_fa_decode_256.comp) to `SIMD16` (`1` `(qh, t)` pair per subgroup, `BC = 8`, `exp2` via `LOG2E`, `split_k <= 32`), and added `q_base_f`/`dst_base_f` 4-byte offset support across decode, prefill, and reduce ([`xe_decode.cpp`](xe_decode.cpp), [`xe_decode.cmake`](xe_decode.cmake)).
+3. **Full-Vocab `lm_head` SLM Caching ([`xe_q8.comp`](xe_q8.comp)):**
+   - Removed the `stride_d <= 32768` gate on `use_slm` for `N_COLS > 1` (while guarding `(p.fusion_flags & 0x200u) == 0u`), cutting `lm_head m=248320, n=4` from `29.00 ms` (`70.1 GFLOPS/s`) to `6.88 ms` (`295.6 GFLOPS/s`).
+4. **Deferred-MTP Cache Reset Guard ([`XeSampling.cmake`](XeSampling.cmake)):**
+   - Guarded `xe_flush_deferred()` and replay checks against `llama_memory_seq_pos_max(ctx_dft, 0) + 1 != xe_defer_toks[0].pos` so non-cached (`cache_prompt=false`) or prefix-invalidated requests cleanly discard stale deferred tokens.
+
+### Measured Results (`~/models/Qwen3.5-0.8B-Q8_0.gguf`, full `248,320` vocab, `-c 32768 --draft-vocab 16384`, `13.5W` PL1)
+
+| Benchmark | Conditions | Prompt (tok/s) | TTFT | Gen (tok/s) | Accepted / Drafted | Mean GPU / Peak Temp / Throttles |
+|---|---|---:|---:|---:|---:|---|
+| 3.5K Profile Baseline (`3,482+16`) | `GGML_VK_PERF_LOGGER=1` | `95.95–107.44` | `32.41–36.29 s` | `26.28` | `9/14` | `500–750 MHz`, `96–97°C` |
+| **3.5K Profile Optimized (`3,480+16`)** | `GGML_VK_PERF_LOGGER=1` | **`377.54–379.36`** | **`9.17–9.22 s`** | **`41.25`** | `9/15` | `900–950 MHz`, `95°C` |
+| 9.2K Fresh Baseline (`9,209+256`) | Hot (`392 MHz`), `13.5W` | `89.80` | `102.54 s` | `8.35` | `134/361` (`37.1%`) | `392 MHz`, `99.0°C`, `+2840` |
+| **9.2K Fresh Optimized (`9,179+256`)** | Hot (`382 MHz`), `13.5W` | **`166.85`** | **`55.01 s`** | **`21.57`** | `143/334` (`42.8%`) | `382 MHz`, `96.0°C`, `+918` |
+| **Short `code08.sh` (`512` tok greedy)** | `13.5W` PL1 | `175.57` | — | **`74.67`** | `354/470` (`75.3%`) | `982 MHz`, `96.0°C` |
+| **Short `normalcode.sh` (`512` tok chat)** | `13.5W` PL1, `temp=0.7` | `166.59` | — | **`73.24`** | `357/459` (`77.8%`) | `983 MHz`, `95.0°C` |
+
+**Shared-Prefix Multi-Turn Tool Use (`9.2K` Context + Tools, `cache_prompt=True`, `enable_thinking=False`):**
+
+| Turn | State (`cache_n` / new `prompt_n`) | Prompt (tok/s) | TTFT | Gen (tok/s) | Accepted / Drafted | Mean GPU / Peak Temp / Throttles |
+|---|---|---:|---:|---:|---:|---|
+| Turn 1 | **Fresh** (`0` / `9,267`) | `213.76` | `43.35 s` | `48.34` (`57` tok) | `40/48` (`83.3%`) | `775 MHz`, `97.0°C`, `+1584` |
+| Turn 2 | **Cached** (`9,263` / `1,067`) | `154.42` | `6.91 s` | `52.65` (`42` tok) | `30/33` (`90.9%`) | `838 MHz`, `87.0°C`, `+0` |
+| Turn 3 | **Cached** (`10,326` / `141`) | `157.66` | `0.89 s` | `22.40` (`141` tok) | `74/198` (`37.4%`) | `406 MHz`, `88.0°C`, `+0` |
+| Turn 4 | **Cached** (`10,463` / `181`) | `146.33` | `1.24 s` | `28.90` (`39` tok) | `22/51` (`43.1%`) | `421 MHz`, `86.0°C`, `+0` |
+
+**Varied Offline Tool-Calling Suite (`10` Fresh Cases, `cache_prompt=False`, `7` Tool + `3` No-Tool):**
+- **Accuracy:** `10/10` exact tool match, `10/10` full argument / no-tool validation pass (`get_weather`, `read_file`, `search_code`, `calculate`, `lookup_order`, `create_event`, `replace_text`, plus 3 no-tool / unavailable-tool cases).
+- **Speed:** `mean_pp = 305.1 tok/s`, `mean_tps = 46.39 tok/s` (`52.68–68.76 tok/s` pre-throttle on cases 1–6; `12.48–41.30 tok/s` under `95–97°C` throttling on cases 7–10).
+
+### Verification, Commands & Limitations
+- **CTest (`ctest --test-dir build --output-on-failure`):** `10/10` passed (`38.72 s`).
+- **CPU Parity:** `xe_qwen35_logits` cosines `0.999817` / `0.99969` (CPU top `11751`/`248046` match); `xe_qwen35_recurrence` cosines `0.999749` / `0.999714` / `0.999817` (CPU top `57044`/`52701`/`310` match). Note: `512`-token `code08.sh` / `normalcode.sh` prose diverges from earlier `build/final_code512.out` / `build/final_norm512.out` due to FP16 Q*K and `exp2` rounding differences while maintaining `0.9997+` CPU logit cosine.
+- **Limitations:** i5-1155G7 remains thermally bounded at `13.5W` PL1 (`95–99°C`, GPU clocks stepping to `382–421 MHz` during sustained long-context decode); at `~30–39 GB/s` DDR4 bandwidth, full-vocab `248,320`-row `lm_head` + `791 MB` target verify weights bound sustained long-context decode once `FA256` and `lm_head` hit memory/ALU efficiency limits.
+- **Usable Commands:**
+  ```sh
+  ./build/tfactory serve --model ~/models/Qwen3.5-0.8B-Q8_0.gguf -c 32768 --draft-vocab 16384 --temp 0 --samplers temperature
+  ./build/tfactory chat --model ~/models/Qwen3.5-0.8B-Q8_0.gguf -c 32768 --draft-vocab 16384
+  ctest --test-dir build --output-on-failure
+  ```
+
+---
+
+## 11. Hydrogen Takeover Investigation, Power/Thermal Diagnosis, Parity Fixes & Story Profiling (`Qwen3.5-0.8B-Q8_0`)
+
+### Power Limit & Thermwatch Investigation
+- **Thermwatch is telemetry-only:** `thermwatch-helper.service` (`/usr/local/libexec/thermwatch-helper`, `ProtectSystem=strict`, `ReadWritePaths=/run/thermwatch /var/lib/thermwatch`, `thermwatch.cpp`, `telemetry.cpp`) only reads RAPL, IMC, NVMe SMART, and battery state into `/run/thermwatch/state.json`. It does not write power or frequency limits.
+- The installed `cpu-cap.service` explicitly writes the 1.3 GHz CPU cap. The MMIO package limit was 13.5 W under the Performance, Balanced and Power Saver profiles. Thermald was active. The process or firmware that originally selected 13.5 W remains unconfirmed.
+
+### Changes Implemented, Regressions Diagnosed & Reverted
+1. **Kept CPU & GPU Changes ([`xe_decode.hpp`](xe_decode.hpp), [`xe_decode.cpp`](xe_decode.cpp), [`xe_decode.cmake`](xe_decode.cmake), [`xe_pack.hpp`](xe_pack.hpp), [`xe_q8.comp`](xe_q8.comp)):**
+   - Vectorized `xe_hash_graph` with SSE4.2 4-lane `_mm_crc32_u64`, expanded `XE_GRAPH_CACHE_SIZE` to `8`, cached `sync_before` per graph step, and bypassed `ggml_vk_host_get` lock acquisition for device-local buffers.
+   - Added 64B-aligned K=1024 split packing (`xe_pack_q8_rows_1024_aligned`) extended cleanly to `m=8192` (`ne[1] >= 8192`) alongside `lm_head`, and added `K_PAIRS=0` `k=2048` / `k=3584` dispatch paths (`xe_q8_k2048_n*`, `xe_q8_k3584_n*`).
+2. **P0 Regression Fixed (`token 248320` abort in [`build/storychat.err`](build/storychat.err)):**
+   - `xe_use_lm_align` (`>= 1024`) aligned `wq` (`4096x1024`) inside QKV triples while `wk/wv` (`512x1024`) and `xe_qkv.comp` used non-aligned layout, producing NaNs that triggered `xe_topk_shortlist.comp`'s `248320` sentinel. Raised threshold to `weight->ne[1] >= 8192` and guarded QKV triples explicitly in Pass 2 (`xe_prepare_weights`).
+3. **Experimental Regressions Tested & Reverted:**
+   - `K_PAIRS == 2` (`xe_head_al_n1..4`) regressed `lm_head` and `m=8192` by `+18–32%` in `GGML_VK_PERF_LOGGER=1` profiling (`10,418–12,276 us` vs `8,310–8,978 us` for `lm_head m=248320 n=4`), and was removed.
+   - `256`-thread `r_iters=2` `xe_swiglu.comp` with split interleaved packing regressed `XE_Q8_SWIGLU` (`8,202–8,670 us` vs `6,729.5 us` baseline) and caused `normalcode.sh` sampled output divergence (`310/601` accepted vs `358/458`), so `xe_swiglu.comp` and `xe_pack_q8_interleaved` were reverted cleanly.
+
+### Measured Results (`-c 32768 --draft-vocab 16384`, full `248,320` vocab, `temp=0.7`, `seed=42`)
+
+| Benchmark | Notes | Prompt (tok/s) | Gen (tok/s) | Accepted / Drafted | Mean GPU / Power / Peak Temp |
+|---|---|---:|---:|---:|---|
+| Historical best `sw_256` (`normalcode.sh`, 512) | 19 W prior run | `186.43` | `88.10` | `358/458` (`3.34` tok/rnd) | `1138 MHz`, `19.0 W`, `95.0°C` |
+| `hydro19` (`normalcode.sh`, 512) | Parent 19 W trial | `116.88` | `64.87` | `358/458` (`3.34` tok/rnd) | `942 MHz`, `19.0 W`, `96.0°C` |
+| `base_h0` (`normalcode.sh`, 512) | Pre-edit `13.5 W` (`61°C` start) | `148.87` | `70.81` | `358/458` (`3.34` tok/rnd) | `967 MHz`, `13.5 W`, `96.0°C` |
+| `prof_nc0` (`normalcode.sh`, `TF_XE_PROF=1`) | Pre-edit (`64°C` start) | `169.88` | `70.84` | `358/458` (`71.02` rnd TPS) | `1014 MHz`, `13.5 W`, `95.0°C` |
+| `prof_nc1` (Phase A CPU edits, warm) | Post-compile warm | `168.25` | `68.86` (`77.86` 3s) | `358/458` (`DIFF_EXIT=0`) | `999 MHz`, `13.5 W`, `96.0°C` |
+| `bench_b1_clean` (after final revert, heat-soaked) | `DIFF_EXIT=0` vs `hydro19.out` | `159.69` | `66.61` | `358/458` (`3.34` tok/rnd) | `1039 MHz`, `19.0 W`, `97.0°C` |
+| `storyunaligned` (`chat_trace.py`, `hi` + 1000-tok story) | Parent opt-out replay (`13.5 W`) | — | `18.73` (`58.7s`) | `1.70 tok/rnd` (`592` rnd) | `488 MHz` (`last20s 337`), `pl1=385`, `14.46 W` |
+| `story_n3` (`chat_trace.py`, current kept binary) | `--spec-draft-n-max 3` | `86.9` | **`20.63`** (`56.2s`) | `1.62 tok/rnd` (`623` rnd) | `705 MHz` (`last20s 468`), `pl1=203`, `15.78 W` |
+
+- **Verification Status:** `ctest --test-dir build --output-on-failure` passed **10/10 (`42.75 s`)** after the `xe_use_lm_align >= 8192` + Pass 2 QKV guard fix (before reverting `K_PAIRS=2` and `xe_swiglu`); after the final `xe_swiglu`/`K_PAIRS=2` revert, `bench_b1_clean` matched `hydro19.out` byte-for-byte (`DIFF_EXIT=0`) and `story_n3` completed cleanly (CTest was not re-run after handoff of `main.cpp` and `build/` to parent).
+
+### Key Bottlenecks & Unimplemented Next Opportunities Identified
+1. **Graph cache.** The Vulkan optimization hook advances the graph epoch. In this llama.cpp checkout the scheduler reset and graph allocation in `llama-context.cpp` occur in the rebuild branch only. The timing totals do not establish a cache hit rate. Keep invalidation until direct hit counters and buffer lifetime tests justify changing it.
+2. **Sustained `13.5 W` PL1 & Prose Acceptance Wall (`story_n3`):** After the initial `~26 s` RAPL window (`~19–21 W`, `94–96°C` thermal flag), sustained `13.5 W` PL1 drops GPU clocks from `916–1350 MHz` to `250–500 MHz` (`last20s = 468 MHz` at `78–80°C`). Fixed `--spec-draft-n-max 3` runs `3.00` draft passes/round (`1,872` calls, `2.53 s` CPU + `1.69 s` graph compute) despite `1.62 tok/rnd` prose acceptance; adaptive draft depth, `QKV`/`k=2048`/`k=3584` 64B pair-alignment, and reducing `10.1` submits/round remain key wins toward higher sustained TPS.
+
+
+## Conversation mode on Iris Xe
+
+Run `tfactory chat --conversation` for Qwen3.5-0.8B Q8_0, 32,768 context capacity, two probabilistically sampled MTP proposals, a 16,384-token draft prefix plus 512 tail IDs and full target verification. Temperature stays at 0.7. Explicit draft depth, draft sampler and context flags take precedence. Prompt lookup is incompatible. A different draft sampler consumes randomness differently, so fixed-seed output can change.
+
+On AC with the 13.5 W MMIO limit, each fresh CLI session used seed 42, thinking off and a single conversation. After “hi”, the two substantive prompts were “Explain why the sky is blue in three sentences for a curious ten-year-old.” and “What changes at sunset? Give a short answer.” Each run started at 68°C. Runs used the order shown.
+
+| Run | Greeting tok/s | Explanation tok/s | Follow-up tok/s |
+|---|---:|---:|---:|
+| Conversation 1 | 44.8 | 35.5 | 36.2 |
+| Original 1 | 54.8 | 35.8 | 31.7 |
+| Original 2 | 54.1 | 35.5 | 31.5 |
+| Conversation 2 | 49.6 | 39.9 | 33.4 |
+
+The four substantive per-turn rates averaged 33.6 tok/s originally and 36.25 tok/s with the preset (unweighted). There were factual errors in both modes. The greeting got slower. On “Generate me a 1000Tokens story” after “hi”, generation reached 20.6 tok/s originally and 21.0 tok/s with two probabilistic proposals. The latter session recorded PL1 in 185 of 264 samples including startup. A separate dinner question went from 32.5 to 38.2 tok/s. These are workload-specific results. The 60 tok/s conversational target is still open.
+
+## Full-reply conversation retest
+
+Qwen3.5-0.8B Q8_0, 32K capacity, full target vocabulary, temperature 0.7, single CLI conversation with thinking off and no prompt lookup. The 13.5 W MMIO limit was active in the four runs below. Each session started between 67 and 68 °C. Numbers are CLI generation rates over complete turns, excluding prefill and model loading. The three prompts follow one another in the same session.
+
+```sh
+printf '%s\n' 'I have a free evening and want to learn a new skill. What would you suggest? Keep it short.' 'What can I do with just a pencil and paper? Give me one exercise.' 'How will I know if I am improving?' /exit |
+  TF_XE_PROF=1 build/tfactory chat --conversation --simple-io --seed 73 -n 160 --spec-draft-n-max 2
+```
+
+| Draft limit | First reply | Exercise | Follow-up | Tokens per verification round |
+|---|---:|---:|---:|---:|
+| 2 | 37.6 | 41.7 | 38.3 | 1.74 |
+| 1 | 38.2 | 44.1 | 32.6 | 1.45 |
+| 1 | 37.4 | 43.9 | 38.0 | 1.45 |
+| 2 | 36.1 | 42.7 | 40.0 | 1.74 |
+
+Mean per-turn rates were 39.4 tok/s at depth two and 39.03 tok/s at depth one. The difference is small relative to variability. The two depths produce different sampled text. Retained the original depth of two.
+
+Increasing the draft vocabulary to 32,768 or 49,152, matching draft repetition penalties, varying depth according to probability, and changing Vulkan submission frequency gave no consistent advantage on the sky/sunset exchange. Stopping at a proposed end token changed later fixed-seed text, so that experiment was removed. The final build generated the same three replies as the starting build in that exchange. The two substantive final rates were 39.0 and 39.1 tok/s.
+
+The one retained MTP change respects a positive per-request remaining draft budget before computing extra proposals. This only saves work near a token or context limit. There is no measured increase in steady-state conversation throughput from that change.
+
+Final story replay (seed 42, “hi” then “Generate me a 1000Tokens story”, 1,000-token limit) measured 23.2 tok/s generation and 90.6 tok/s prompt processing. Peak package temperature was 96°C and 157 of 242 session samples reported PL1. Reply text matched the earlier 21.0 tok/s replay with timings removed. Both sessions made 1,108 draft calls, so the difference cannot be attributed to the budget optimization. All 13 CTests passed, including a three-token limit with a three-proposal maximum that issued just one draft call.
+
+## Open-ended conversation, 13.5 W MMIO limit
+
+The terminal-only conversation path now uses one CPU batch worker for both the target and MTP, disables idle polling for the draft and skips the empty warm-up evaluation. This defers some work to the first prompt. The server and original chat mode retain their prior settings. The model remains Qwen3.5-0.8B Q8_0, full target vocabulary, temperature 0.7 and 32K context capacity. No prompt lookup or parallel streams.
+
+Reproduce with `python3 bench_chat.py build/open_new --seed 479 --seed 811`. To compare against prior settings use `python3 bench_chat.py build/open_old --seed 811 --seed 479 --warmup -tb 4 -tbd 4`. The CLI defaults for draft polling already follow the zero polling setting. Supply your own prompts with `--prompts FILE --seed 123` (one user message per line). Each case gets a new process and retains its own conversation between turns. Outputs, prompts and timing samples are saved locally in the specified directory.
+
+| Seed and pass | Previous first / follow-up tok/s | Updated first / follow-up tok/s |
+|---|---:|---:|
+| 479 A | 47.0 / 15.0 | 45.2 / 39.9 |
+| 811 A | 44.5 / 21.6 | 39.4 / 25.3 |
+| 479 B | 46.4 / 37.1 | 47.8 / 29.9 |
+| 811 B | 43.2 / 34.8 | 42.9 / 42.8 |
+
+Two distinct conversations, two runs each, 192-token cap per turn. Timing lines excluded, answers matched byte for byte between settings. Equal-weight generation means across the eight turns were 36.20 and 39.15 tok/s. Follow-ups averaged 27.125 and 34.475, first replies 45.275 and 43.825. PL1 samples varied substantially across runs. Starting temperatures ranged from 66 to 68°C. With only two seeds and variable throttling the gain may not generalize. The earlier draft-temperature experiment was removed.
+
+Separate short, naturally ended gift-advice conversation (seed 917, 1,024-token cap, no PL1 samples) ran at 46.0 / 41.9 tok/s before and 44.3 / 39.9 after. Both sessions took about 7.2 seconds including startup. Prompt processing on the first turn fell from 128.5 to 67.0 tok/s with deferred warm-up. The 60 tok/s goal remains unmet.
+
+## Active pruning and profile search
+
+On the Iris Xe, `tfactory rsi tune --rounds 2` tested relative activation thresholds 50 and 25 per mille on the 3,584-channel down projection. The dense CPU/Vulkan minimum logit cosine was 0.999540. The two pruned runs reached 0.995268 and 0.999532 with matching top tokens on the CPU reference probe. Both changed the first fixed-seed conversation's output hash, so neither proceeded to the second pair. No pruning profile was promoted. The GGUF is unchanged and active threshold remains zero. See [RSI.md](RSI.md) for rollback and provider usage.

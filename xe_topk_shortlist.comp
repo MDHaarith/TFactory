@@ -18,8 +18,8 @@ layout(push_constant) uniform parameter {
 layout(binding = 0) readonly  buffer A { float data_a[]; };
 layout(binding = 1) writeonly buffer T { ivec2 data_t[]; };
 
-shared float s_val[8];
-shared uint  s_id[8];
+shared float s_val[16];
+shared uint  s_id[16];
 
 void main() {
     const uint wg    = gl_WorkGroupID.x;
@@ -32,60 +32,47 @@ void main() {
         : (p.tail_start + (wg - p.prefix_wgs) * 1024u + lid);
     const uint limit = (wg < p.prefix_wgs) ? p.prefix : p.total_vocab;
 
+    const float neg_inf = uintBitsToFloat(0xff800000u);
     float v[8];
-    uint  id[8];
     [[unroll]] for (uint j = 0u; j < 8u; ++j) {
         const uint idx = base_idx + j * 128u;
-        if (idx < limit) {
-            v[j]  = data_a[idx];
-            id[j] = idx;
-        } else {
-            v[j]  = uintBitsToFloat(0xff800000u);
-            id[j] = p.total_vocab;
-        }
+        v[j] = idx < limit ? data_a[idx] : neg_inf;
     }
 
+    // Only the winner loses a candidate. Keep the other lanes' maxima in
+    // registers across rounds. The first equal score has the smallest ID.
+    uint removed = 0u;
+    uint winner = p.total_vocab;
+    float best = neg_inf;
+    uint id = p.total_vocab;
     for (uint step = 0u; step < p.k; ++step) {
-        float t_val = uintBitsToFloat(0xff800000u);
-        uint  t_id  = p.total_vocab;
-        uint  t_j   = 0u;
-        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-            if (id[j] < p.total_vocab &&
-                (t_id >= p.total_vocab || v[j] > t_val || (v[j] == t_val && id[j] < t_id))) {
-                t_val = v[j];
-                t_id  = id[j];
-                t_j   = j;
+        if (step == 0u || id == winner) {
+            best = neg_inf;
+            id = p.total_vocab;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                const uint idx = base_idx + j * 128u;
+                if (idx < limit && (removed & (1u << j)) == 0u &&
+                    (id == p.total_vocab || v[j] > best)) {
+                    best = v[j];
+                    id = idx;
+                }
             }
         }
-
-        // Subgroup reduction with deterministic lowest-ID tie breaking
-        const float sg_max = subgroupMax(t_val);
-        const uint  sg_tie = subgroupMin((t_val == sg_max) ? t_id : p.total_vocab);
+        const float local_max = subgroupMax(best);
+        const uint local_id = subgroupMin(best == local_max ? id : p.total_vocab);
+        // Alternate shared banks so the next write cannot race a slow reader.
+        const uint bank = (step & 1u) * 8u;
         if (lane == 0u) {
-            s_val[sg] = sg_max;
-            s_id[sg]  = sg_tie;
+            s_val[bank + sg] = local_max;
+            s_id[bank + sg] = local_id;
         }
         barrier();
-
-        float w_val = uintBitsToFloat(0xff800000u);
-        uint  w_id  = p.total_vocab;
-        [[unroll]] for (uint s = 0u; s < 8u; ++s) {
-            const float sv = s_val[s];
-            const uint  si = s_id[s];
-            if (si < p.total_vocab &&
-                (w_id >= p.total_vocab || sv > w_val || (sv == w_val && si < w_id))) {
-                w_val = sv;
-                w_id  = si;
-            }
-        }
-
-        if (t_id == w_id && w_id < p.total_vocab) {
-            v[t_j]  = uintBitsToFloat(0xff800000u);
-            id[t_j] = p.total_vocab;
-        }
-        if (lid == 0u) {
-            data_t[wg * p.k + step] = ivec2(int(w_id), floatBitsToInt(w_val));
-        }
-        barrier();
+        const float candidate = lane < 8u ? s_val[bank + lane] : neg_inf;
+        const float score = subgroupMax(candidate);
+        winner = subgroupMin(lane < 8u && candidate == score ? s_id[bank + lane] : p.total_vocab);
+        if (id == winner && id < p.total_vocab)
+            removed |= 1u << ((id - base_idx) / 128u);
+        if (lid == 0u)
+            data_t[wg * p.k + step] = ivec2(int(winner), floatBitsToInt(score));
     }
 }

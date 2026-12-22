@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101116">
+  <title>TFactory · Architecture Explorer</title>
+  <link rel="icon" type="image/svg+xml" href="./mark.svg">
+  <link rel="stylesheet" href="./explorer.css">
+  <script type="module" src="./explorer.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to explorer</a>
+  <header class="topbar">
+    <a href="./" class="brand" aria-label="TFactory Architecture Explorer">
+      <img src="./mark.svg" alt="" width="29" height="29">
+      <b>TFactory</b>
+    </a>
+    <span class="top-divider"></span><span class="edition">Architecture explorer</span>
+    <div class="top-actions">
+      <span class="simulation"><i></i> Illustrative simulation</span>
+      <a class="chat-link" href="../">Open chat <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <div class="shell">
+    <aside class="sidebar">
+      <p class="eyebrow nav-heading">EXPLORER</p>
+      <nav id="navigation" aria-label="Architecture modes"></nav>
+      <div class="platform">
+        <p class="eyebrow"><i></i> REFERENCE SYSTEM</p>
+        <strong>Intel Iris Xe</strong>
+        <span>Tiger Lake GT2 · Xe-LP</span>
+        <div class="platform-meta"><span>80 EUs</span><span>VULKAN</span></div>
+      </div>
+      <details class="keyboard">
+        <summary>Keyboard shortcuts</summary>
+        <p><kbd>Space</kbd> Play or pause<br><kbd>←</kbd> <kbd>→</kbd> Step<br><kbd>+</kbd> <kbd>−</kbd> Zoom</p>
+      </details>
+    </aside>
+    <main id="main">
+      <header class="intro">
+        <div>
+          <p id="section-label" class="eyebrow section-label"></p>
+          <h1 id="title">System overview</h1>
+          <p id="subtitle" class="subtitle"></p>
+        </div>
+        <span id="mode-tag" class="mode-tag"></span>
+      </header>
+      <div class="workbench">
+        <section class="stage" aria-label="Interactive architecture diagram">
+          <header class="stage-header">
+            <div class="stage-heading"><span class="scope-mark" aria-hidden="true">⊞</span><b id="diagram-title"></b></div>
+            <div id="scene-tabs" aria-label="Diagram variants"></div>
+            <div class="zoom-tools" aria-label="Diagram zoom">
+              <button id="zoom-out" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+              <button id="zoom-fit" type="button" aria-label="Fit diagram" title="Fit diagram">100%</button>
+              <button id="zoom-in" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+            </div>
+          </header>
+          <div id="parameters" class="parameters" hidden></div>
+          <div id="diagram-wrap">
+            <svg id="diagram" viewBox="0 0 780 445" role="group" aria-label="Architecture diagram"></svg>
+            <span class="canvas-hint" aria-hidden="true"><span>DRAG TO PAN · SCROLL TO ZOOM</span><span>DRAG TO PAN · PINCH TO ZOOM</span></span>
+          </div>
+          <div class="legend" aria-label="Diagram legend">
+            <span class="memory"><i></i> Memory</span>
+            <span class="compute"><i></i> Compute</span>
+            <span class="control"><i></i> Control</span>
+            <span class="output"><i></i> Output</span>
+          </div>
+          <section class="transport" aria-label="Animation controls">
+            <div class="transport-head"><span class="eyebrow">EXECUTION TIMELINE</span><span id="step-counter"></span></div>
+            <ol id="timeline" aria-label="Execution steps"></ol>
+            <div class="transport-controls">
+              <button id="reset" class="transport-icon" type="button" aria-label="Reset animation" title="Reset animation">↺</button>
+              <button id="back" class="transport-icon" type="button" aria-label="Step backward" title="Step backward">◀</button>
+              <button id="play" type="button" class="play"><span aria-hidden="true">▶</span> Play</button>
+              <button id="forward" class="transport-icon" type="button" aria-label="Step forward" title="Step forward">▶</button>
+              <label class="speed">Speed <select id="speed" aria-label="Animation speed">
+                <option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option><option value="2">2×</option>
+              </select></label>
+            </div>
+          </section>
+        </section>
+        <aside class="inspector" aria-label="Step details">
+          <div class="inspector-cap"><span class="scope-mark" aria-hidden="true">◎</span> Step inspector</div>
+          <div id="explanation" aria-live="polite"></div>
+          <section class="facts" aria-label="Reference facts">
+            <p class="eyebrow">REFERENCE FACTS</p>
+            <dl id="facts"></dl>
+          </section>
+          <details class="sources">
+            <summary><span>Evidence &amp; sources</span><span aria-hidden="true">＋</span></summary>
+            <ul id="sources"></ul>
+          </details>
+        </aside>
+      </div>
+      <footer class="footer"><span>TFACTORY / ARCHITECTURE LAB</span><span>Educational playback · no live GPU telemetry</span></footer>
+    </main>
+  </div>
+</body>
+</html>

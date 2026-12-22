@@ -1,0 +1,25 @@
+,{"stream_name":"stdout","time":219.897961375,"data":"[ 211.8s] RUN: cmake --build /tmp/df2/llama_build --target dump_q2k_taps -j4\n"}
+,{"stream_name":"stdout","time":2213.659636103,"data":"[ 98%] Building CXX object CMakeFiles/dump_q2k_taps.dir/dump_q2k_taps.cpp.o\n"}
+,{"stream_name":"stderr","time":2214.112949112,"data":"/tmp/df2/llama.cpp/dump_q2k_taps.cpp: In function ‘int main(int, char**)’:\n"}
+,{"stream_name":"stderr","time":2214.112983442,"data":"/tmp/df2/llama.cpp/dump_q2k_taps.cpp:69:8: error: ‘struct llama_model_params’ has no member named ‘use_mmap’\n"}
+,{"stream_name":"stderr","time":2214.117511911,"data":"/tmp/df2/llama.cpp/dump_q2k_taps.cpp:119:41: warning: ‘llama_batch llama_batch_init(int32_t, int32_t, int32_t)’ is deprecated: use llama_batch_ext_init instead [-Wdeprecated-declarations]\n"}
+,{"stream_name":"stderr","time":2214.117768502,"data":"In file included from /tmp/df2/llama.cpp/dump_q2k_taps.cpp:2:\n"}
+,{"stream_name":"stderr","time":2214.117784152,"data":"  996 |     DEPRECATED(LLAMA_API struct llama_batch llama_batch_init(\n"}
+,{"stream_name":"stderr","time":2214.11779274,"data":"/tmp/df2/llama.cpp/src/../include/llama.h:30:36: note: in definition of macro ‘DEPRECATED’\n"}
+,{"stream_name":"stderr","time":2214.11779727,"data":"   30 | #    define DEPRECATED(func, hint) func __attribute__((deprecated(hint)))\n"}
+,{"stream_name":"stderr","time":2214.118691055,"data":"/tmp/df2/llama.cpp/dump_q2k_taps.cpp:143:29: warning: ‘int32_t llama_decode(llama_context*, llama_batch)’ is deprecated: use llama_process with LLAMA_PROCESS_TYPE_DECODE instead [-Wdeprecated-declarations]\n"}
+,{"stream_name":"stderr","time":2214.118869871,"data":" 1029 |     DEPRECATED(LLAMA_API int32_t llama_decode(\n"}
+,{"stream_name":"stderr","time":2214.118878043,"data":"/tmp/df2/llama.cpp/src/../include/llama.h:30:36: note: in definition of macro ‘DEPRECATED’\n"}
+,{"stream_name":"stderr","time":2214.118882679,"data":"   30 | #    define DEPRECATED(func, hint) func __attribute__((deprecated(hint)))\n"}
+,{"stream_name":"stderr","time":2214.121810018,"data":"/tmp/df2/llama.cpp/dump_q2k_taps.cpp:225:21: warning: ‘void llama_batch_free(llama_batch)’ is deprecated: use llama_batch_ext_free instead [-Wdeprecated-declarations]\n"}
+,{"stream_name":"stderr","time":2214.121958586,"data":" 1003 |     DEPRECATED(LLAMA_API void llama_batch_free(struct llama_batch batch),\n"}
+,{"stream_name":"stderr","time":2214.121966024,"data":"/tmp/df2/llama.cpp/src/../include/llama.h:30:36: note: in definition of macro ‘DEPRECATED’\n"}
+,{"stream_name":"stderr","time":2214.121969659,"data":"   30 | #    define DEPRECATED(func, hint) func __attribute__((deprecated(hint)))\n"}
+,{"stream_name":"stderr","time":2214.226782863,"data":"gmake[3]: *** [CMakeFiles/dump_q2k_taps.dir/build.make:79: CMakeFiles/dump_q2k_taps.dir/dump_q2k_taps.cpp.o] Error 1\n"}
+,{"stream_name":"stderr","time":2214.227147738,"data":"gmake[2]: *** [CMakeFiles/Makefile2:412: CMakeFiles/dump_q2k_taps.dir/all] Error 2\n"}
+,{"stream_name":"stderr","time":2214.22760521,"data":"gmake[1]: *** [CMakeFiles/Makefile2:419: CMakeFiles/dump_q2k_taps.dir/rule] Error 2\n"}
+,{"stream_name":"stderr","time":2214.228000249,"data":"gmake: *** [Makefile:169: dump_q2k_taps] Error 2\n"}
+,{"stream_name":"stderr","time":2214.23231185,"data":"Traceback (most recent call last):\n"}
+,{"stream_name":"stderr","time":2214.234240108,"data":"    run_cmd([\"cmake\", \"--build\", str(build_dir), \"--target\", \"dump_q2k_taps\", \"-j4\"])\n"}
+,{"stream_name":"stderr","time":2214.234268046,"data":"    raise RuntimeError(f\"Command failed rc={p.returncode}: {cmd}\")\n"}
+,{"stream_name":"stderr","time":2214.23427587,"data":"RuntimeError: Command failed rc=2: ['cmake', '--build', '/tmp/df2/llama_build', '--target', 'dump_q2k_taps', '-j4']\n"}

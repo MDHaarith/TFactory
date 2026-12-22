@@ -1,0 +1,353 @@
+--- /home/mdhaarith/.cache/q4xe/slingshot_llama/src/llama-mmap.cpp	2026-12-10 14:32:47.000000000 +0530
++++ /home/mdhaarith/.cache/q4xe/slingshot_lab_build/stream/llama-mmap.cpp.new	2026-12-21 23:45:31.275274546 +0530
+@@ -61,6 +61,232 @@
+ }
+ #endif
+ 
++#ifdef __linux__
++#include <chrono>
++#include <fstream>
++#include <limits>
++#include <string>
++#include <vector>
++
++namespace {
++
++constexpr size_t SLINGSHOT_STREAM_MAX_CHUNK_BYTES = 8u * 1024u * 1024u;
++
++struct slingshot_stream_cfg {
++    bool     enabled      = false;
++    bool     debug        = false;
++    size_t   page_size    = 4096;
++    size_t   chunk_bytes  = SLINGSHOT_STREAM_MAX_CHUNK_BYTES;
++    size_t   min_free_kib = 512u * 1024u;
++    uint64_t pace_ms      = 25;
++    uint64_t max_pace_ms  = 4;
++};
++
++static std::string slingshot_stream_canonical(const std::string & path) {
++    char * resolved = realpath(path.c_str(), nullptr);
++    if (!resolved) {
++        return {};
++    }
++    std::string out(resolved);
++    std::free(resolved);
++    return out;
++}
++
++static size_t slingshot_stream_parse_size_env(const char * name, size_t fallback) {
++    const char * raw = std::getenv(name);
++    if (!raw || raw[0] == '\0') {
++        return fallback;
++    }
++    char * end = nullptr;
++    errno = 0;
++    unsigned long long val = std::strtoull(raw, &end, 10);
++    if (errno != 0 || end == raw || *end != '\0') {
++        return fallback;
++    }
++    return static_cast<size_t>(val);
++}
++
++static slingshot_stream_cfg slingshot_stream_init_for_path(const std::string & fname, size_t alignment) {
++    slingshot_stream_cfg cfg;
++
++    const char * enable = std::getenv("SLINGSHOT_STREAM_ENABLE");
++    if (!enable || std::strcmp(enable, "1") != 0) {
++        return cfg;
++    }
++    const char * paths = std::getenv("SLINGSHOT_STREAM_PATHS");
++    if (!paths || paths[0] == '\0') {
++        return cfg;
++    }
++
++    const std::string cand_canon = slingshot_stream_canonical(fname);
++    const std::string cand_key   = !cand_canon.empty() ? cand_canon : fname;
++    if (cand_key.empty() || cand_key[0] != '/') {
++        return cfg;
++    }
++
++    bool matched = false;
++    const std::string list(paths);
++    size_t start = 0;
++    while (start <= list.size()) {
++        size_t sep = list.find(':', start);
++        std::string entry = (sep == std::string::npos) ? list.substr(start) : list.substr(start, sep - start);
++        if (!entry.empty() && entry[0] == '/') {
++            const std::string entry_canon = slingshot_stream_canonical(entry);
++            if (!entry_canon.empty() && !cand_canon.empty()) {
++                if (entry_canon == cand_canon) {
++                    matched = true;
++                    break;
++                }
++            } else if (entry == cand_key) {
++                matched = true;
++                break;
++            }
++        }
++        if (sep == std::string::npos) {
++            break;
++        }
++        start = sep + 1;
++    }
++
++    if (!matched) {
++        return cfg;
++    }
++
++    long ps = sysconf(_SC_PAGESIZE);
++    cfg.page_size = ps > 0 ? static_cast<size_t>(ps) : 4096u;
++    const size_t min_align = std::max<size_t>(alignment, 1u);
++
++    size_t requested_chunk = slingshot_stream_parse_size_env("SLINGSHOT_STREAM_CHUNK_BYTES", SLINGSHOT_STREAM_MAX_CHUNK_BYTES);
++    if (requested_chunk == 0) {
++        requested_chunk = SLINGSHOT_STREAM_MAX_CHUNK_BYTES;
++    }
++    size_t capped_chunk = std::min<size_t>(requested_chunk, SLINGSHOT_STREAM_MAX_CHUNK_BYTES);
++    size_t aligned_chunk = (capped_chunk / min_align) * min_align;
++    if (aligned_chunk < min_align) {
++        aligned_chunk = min_align;
++    }
++    cfg.chunk_bytes = aligned_chunk;
++
++    const size_t min_free_mib = slingshot_stream_parse_size_env("SLINGSHOT_STREAM_MIN_FREE_MIB", 512u);
++    if (min_free_mib <= (std::numeric_limits<size_t>::max() / 1024u)) {
++        cfg.min_free_kib = min_free_mib * 1024u;
++    }
++    cfg.pace_ms     = static_cast<uint64_t>(slingshot_stream_parse_size_env("SLINGSHOT_STREAM_PACE_MS", 25u));
++    cfg.max_pace_ms = static_cast<uint64_t>(slingshot_stream_parse_size_env("SLINGSHOT_STREAM_MAX_PACE_MS", 4u));
++
++    const char * dbg = std::getenv("SLINGSHOT_STREAM_DEBUG");
++    cfg.debug = (dbg && std::strcmp(dbg, "1") == 0);
++    cfg.enabled = true;
++    return cfg;
++}
++
++static bool slingshot_stream_read_mem_free_kib(size_t & out_kib) {
++    std::ifstream in("/proc/meminfo");
++    if (!in) {
++        return false;
++    }
++    std::string key;
++    size_t val = 0;
++    std::string unit;
++    while (in >> key >> val) {
++        if (key == "MemFree:") {
++            out_kib = val;
++            return true;
++        }
++        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
++    }
++    return false;
++}
++
++static void slingshot_stream_pace(const slingshot_stream_cfg & cfg, uint64_t & pace_events) {
++    if (cfg.min_free_kib == 0 || cfg.pace_ms == 0 || cfg.max_pace_ms == 0) {
++        return;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    for (;;) {
++        size_t mem_free_kib = 0;
++        if (!slingshot_stream_read_mem_free_kib(mem_free_kib) || mem_free_kib >= cfg.min_free_kib) {
++            return;
++        }
++        const auto elapsed_ms = static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
++        if (elapsed_ms >= cfg.max_pace_ms) {
++            return;
++        }
++        const uint64_t sleep_ms = std::min<uint64_t>(cfg.pace_ms, cfg.max_pace_ms - elapsed_ms);
++        if (sleep_ms == 0) {
++            return;
++        }
++        usleep(static_cast<useconds_t>(sleep_ms * 1000u));
++        ++pace_events;
++    }
++}
++
++static void slingshot_stream_snapshot_cold(int fd, size_t chunk_off, size_t chunk_len, size_t file_size,
++                                           size_t page_size, size_t & out_page_start,
++                                           std::vector<unsigned char> & out_vec) {
++    out_vec.clear();
++    out_page_start = 0;
++    if (page_size == 0 || chunk_len == 0) {
++        return;
++    }
++    const size_t page_start    = ((chunk_off + page_size - 1u) / page_size) * page_size;
++    const size_t raw_end       = chunk_off + chunk_len;
++    const size_t file_full_end = (file_size / page_size) * page_size;
++    const size_t capped_end    = std::min(raw_end, file_full_end);
++    const size_t page_end      = (capped_end / page_size) * page_size;
++    if (page_end <= page_start) {
++        return;
++    }
++
++    const size_t map_len = page_end - page_start;
++    const size_t n_pages = map_len / page_size;
++    void * map_ptr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(page_start));
++    if (map_ptr == MAP_FAILED) {
++        return;
++    }
++    out_vec.resize(n_pages);
++    const int rc = mincore(map_ptr, map_len, out_vec.data());
++    munmap(map_ptr, map_len);
++    if (rc != 0) {
++        out_vec.clear();
++        return;
++    }
++    out_page_start = page_start;
++}
++
++static void slingshot_stream_drop_cold(int fd, size_t actual_end, size_t page_size, size_t page_start,
++                                       const std::vector<unsigned char> & vec,
++                                       uint64_t & dropped_pages, uint64_t & kept_hot_pages) {
++    if (vec.empty() || page_size == 0) {
++        return;
++    }
++    const size_t max_page_end = (actual_end / page_size) * page_size;
++    if (max_page_end <= page_start) {
++        return;
++    }
++    const size_t usable_pages = std::min(vec.size(), (max_page_end - page_start) / page_size);
++    size_t i = 0;
++    while (i < usable_pages) {
++        if ((vec[i] & 1u) != 0u) {
++            ++kept_hot_pages;
++            ++i;
++            continue;
++        }
++        const size_t run_start = i;
++        while (i < usable_pages && (vec[i] & 1u) == 0u) {
++            ++i;
++        }
++        const off_t off = static_cast<off_t>(page_start + run_start * page_size);
++        const off_t len = static_cast<off_t>((i - run_start) * page_size);
++        (void) posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED);
++        dropped_pages += static_cast<uint64_t>(i - run_start);
++    }
++}
++
++} // namespace
++#endif // __linux__
++
+ // llama_file
+ 
+ struct llama_file::impl {
+@@ -431,6 +657,15 @@
+             if (ret == -1) {
+                 throw std::runtime_error(format("seek error: %s", strerror(errno)));
+             }
++            if (alignment > 1) {
++                stream = slingshot_stream_init_for_path(fname, alignment);
++                if (stream.enabled && stream.debug) {
++                    LLAMA_LOG_INFO("%s: slingshot stream enabled for '%s' (chunk=%zu, min_free_kib=%zu, pace_ms=%llu, max_pace_ms=%llu)\n",
++                                   __func__, fname.c_str(), stream.chunk_bytes, stream.min_free_kib,
++                                   static_cast<unsigned long long>(stream.pace_ms),
++                                   static_cast<unsigned long long>(stream.max_pace_ms));
++                }
++            }
+             return true;
+         }
+         return false;
+@@ -501,8 +736,29 @@
+             }
+         } else {
+             size_t bytes_read = 0;
++            std::vector<unsigned char> cold_vec;
+             while (bytes_read < len) {
+-                const size_t to_read = len - bytes_read;
++                const bool use_stream = stream.enabled && alignment > 1;
++                const size_t to_read = use_stream
++                    ? std::min(len - bytes_read, stream.chunk_bytes)
++                    : (len - bytes_read);
++
++                size_t chunk_off = 0;
++                size_t cold_page_start = 0;
++                bool have_chunk_off = false;
++                if (use_stream) {
++                    if (to_read >= 1024u * 1024u) {
++                        slingshot_stream_pace(stream, stream_pace_events);
++                    }
++                    off_t cur_pos = lseek(fd, 0, SEEK_CUR);
++                    if (cur_pos >= 0) {
++                        chunk_off = static_cast<size_t>(cur_pos);
++                        have_chunk_off = true;
++                        slingshot_stream_snapshot_cold(fd, chunk_off, to_read, size,
++                                                       stream.page_size, cold_page_start, cold_vec);
++                    }
++                }
++
+                 ssize_t ret = ::read(fd, reinterpret_cast<char *>(ptr) + bytes_read, to_read);
+ 
+                 if (ret == -1) {
+@@ -516,9 +770,10 @@
+                         close(fd);
+                         fd = -1;
+                         alignment = 1;
++                        stream.enabled = false;
+                         init_fp("rb");
+                         seek(read_offset, SEEK_SET);
+-                        read_raw_unsafe(static_cast<char *>(ptr) + bytes_read, to_read);
++                        read_raw_unsafe(static_cast<char *>(ptr) + bytes_read, len - bytes_read);
+                         return;
+                     }
+                     throw std::runtime_error(format("read error: %s", strerror(errno)));
+@@ -532,6 +787,13 @@
+                     throw std::runtime_error("unexpectedly reached end of file");
+                 }
+ 
++                if (use_stream && have_chunk_off) {
++                    slingshot_stream_drop_cold(fd, chunk_off + static_cast<size_t>(ret),
++                                               stream.page_size, cold_page_start, cold_vec,
++                                               stream_dropped_pages, stream_kept_hot_pages);
++                    ++stream_chunks;
++                }
++
+                 bytes_read += (size_t) ret;
+             }
+         }
+@@ -544,7 +808,8 @@
+         size_t bytes_to_read = (offset_from_alignment + len + alignment - 1) & ~(alignment - 1);
+ 
+         // stage through a bounded buffer, so that a large tensor is not held in memory twice while it loads
+-        const size_t buffer_size = std::min<size_t>(bytes_to_read, LLAMA_DIRECT_IO_BUFFER_SIZE);
++        const size_t max_buf = stream.enabled ? stream.chunk_bytes : size_t(LLAMA_DIRECT_IO_BUFFER_SIZE);
++        const size_t buffer_size = std::min<size_t>(bytes_to_read, max_buf);
+ 
+         void * raw_buffer = nullptr;
+         int ret = posix_memalign(&raw_buffer, alignment, buffer_size);
+@@ -554,6 +817,7 @@
+             close(fd);
+             fd = -1;
+             alignment = 1;
++            stream.enabled = false;
+             init_fp("rb");
+             seek(offset, SEEK_SET);
+             read_raw_unsafe(dest, len);
+@@ -618,6 +884,14 @@
+     }
+ 
+     ~impl() {
++        if (stream.enabled && stream.debug) {
++            LLAMA_LOG_INFO("%s: slingshot stream summary for '%s': chunks=%llu dropped_pages=%llu kept_hot_pages=%llu pace_events=%llu\n",
++                           __func__, fname.c_str(),
++                           static_cast<unsigned long long>(stream_chunks),
++                           static_cast<unsigned long long>(stream_dropped_pages),
++                           static_cast<unsigned long long>(stream_kept_hot_pages),
++                           static_cast<unsigned long long>(stream_pace_events));
++        }
+         if (fd != -1) {
+             close(fd);
+         } else if (fp && owns_fp) {
+@@ -626,6 +898,11 @@
+     }
+     int fd = -1;
+     std::string fname;
++    slingshot_stream_cfg stream;
++    uint64_t stream_chunks = 0;
++    uint64_t stream_dropped_pages = 0;
++    uint64_t stream_kept_hot_pages = 0;
++    uint64_t stream_pace_events = 0;
+ #endif
+ 
+     size_t read_alignment() const {

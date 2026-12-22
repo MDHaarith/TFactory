@@ -1,0 +1,13 @@
+file	label	rc	tripped	trip_reason	elapsed_s
+reviewed-oldshader-tie24-v4.abort	chat	2	False	None	16.8
+reviewed-swap72-ram.abort	ord1_fullq4k_32k	-15	True	sustained_swap_3x_in=0.0MiBs_out=72.7MiBs@6.10s	6.7
+reviewed-swap79-cold.abort	ord1_fullq4k_32k	-15	True	sustained_swap_3x_in=0.0MiBs_out=79.2MiBs@6.22s	6.82
+reviewed-temp95-ord1-b8.abort	chat	-15	True	pkg_temp_95C>=95C@32.55s	32.65
+reviewed-temp95-ord2-paired.abort	chat	-15	True	pkg_temp_95C>=95C@35.60s	36.0
+suite.abort.archived.1797924625	chat	2	False	None	31.21
+suite.abort.archived.1797924658	chat	-15	True	pkg_temp_95C>=95C@20.41s	20.52
+suite.abort.archived.1797924675	chat	-15	True	sustained_swap_3x_in=0.0MiBs_out=41.1MiBs@6.09s	6.4
+suite.abort.archived.1797924710	chat	-15	True	sustained_swap_3x_in=0.1MiBs_out=16.4MiBs@11.21s	11.52
+suite.abort.archived.1797924789	chat	2	False	None	29.05
+suite.abort.archived.1797924826	chat	2	False	None	22.52
+suite.abort.archived.1797924960	chat	-15	True	pkg_temp_95C>=95C@28.49s	28.89

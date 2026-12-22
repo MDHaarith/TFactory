@@ -1,0 +1,167 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Isolated experimental Q4_K multi-token verifier variant (V3 width-5/6).
+// Addresses the four-position boundary in PROJECT_INTER_DIMENSIONAL_SLINGSHOT.md §2B:
+// - Keeps the exact V3 descriptor interface, push constants, strides, and reductions.
+// - Defaults to ROWS=16, TPR=4 (local_size_x=64), SG8-compatible (subgroupClusteredAdd(_, 4)).
+// - MAX_NT=6 processes B=5 and B=6 in a single weight pass (no double-read of Q4_K blocks).
+// - Reuses each packed uvec4 weight fragment across two narrow activation groups (GROUP_NT=3)
+//   and splits lo/hi nibble extraction so only one unpacked q fragment is live at a time.
+// - Preserves exact per-column FMA operation order relative to q4_ver_v3.comp.
+//
+// EXPERIMENTAL: NOT GPU-measured, NOT claimed faster or equivalent on hardware until tested.
+#ifndef TPR
+#define TPR 4
+#endif
+#ifndef ROWS
+#define ROWS 16
+#endif
+#ifndef MAX_NT
+#define MAX_NT 6
+#endif
+#ifndef GROUP_NT
+#define GROUP_NT 3
+#endif
+
+layout(local_size_x = TPR * ROWS) in;
+layout(binding = 0, std430) readonly buffer Weights { uvec4 weights_v4[]; };
+layout(binding = 1, std430) readonly buffer Activations { uint activations[]; };
+layout(binding = 2, std430) writeonly buffer Output { float output_values[]; };
+layout(binding = 3, std430) readonly buffer Fuse0 { float fuse0[]; };
+layout(binding = 4, std430) readonly buffer Fuse1 { float fuse1[]; };
+
+layout(push_constant) uniform Params {
+    uint ncols, stride_a, stride_b, stride_d;
+    uint batch_stride_a, batch_stride_b, batch_stride_d;
+    uint n_tok;
+} p;
+
+shared uint sx[MAX_NT * 72u];
+
+int dot16(uvec4 a, ivec4 b) {
+    return dotPacked4x8EXT(int(a.x), b.x) + dotPacked4x8EXT(int(a.y), b.y) +
+           dotPacked4x8EXT(int(a.z), b.z) + dotPacked4x8EXT(int(a.w), b.w);
+}
+
+void accum_nibble(uvec4 q, float dsc, float dmn, uint d_off, uint qb_off,
+                  uint t_base, uint nt, inout float sums[MAX_NT]) {
+    [[unroll]] for (uint k = 0u; k < GROUP_NT; ++k) {
+        uint t = t_base + k;
+        if (t < MAX_NT && t < nt) {
+            uint ab = t * 72u;
+            vec2 ds = unpackHalf2x16(sx[ab + d_off]);
+            uint qb = ab + qb_off;
+            ivec4 xb = ivec4(sx[qb], sx[qb + 1u], sx[qb + 2u], sx[qb + 3u]);
+            sums[t] = fma(ds.x * dsc, float(dot16(q, xb)), sums[t] - dmn * ds.y);
+        }
+    }
+}
+
+void do_chunk(uint base_v4, vec2 dm, uint s0, uint s1, uint s2, uint c, uint st,
+              uint nt, inout float sums[MAX_NT]) {
+    uvec4 packed = weights_v4[base_v4 + 1u + c * 2u + st];
+    uint p_lo = (c & 1u) * 2u;
+    uint p_hi = p_lo + 1u;
+    uint c_ab_off = (c >> 1) * 36u;
+    uint qb_lo_off = c_ab_off + 4u + (p_lo * 2u + st) * 4u;
+    uint qb_hi_off = c_ab_off + 4u + (p_hi * 2u + st) * 4u;
+    uint d_lo_off = c_ab_off + p_lo;
+    uint d_hi_off = c_ab_off + p_hi;
+
+    // Low nibble pass across two small activation groups (narrow live state).
+    uint g_lo = c * 2u;
+    uint sc_lo, mn_lo;
+    if (c < 2u) {
+        uint sh_lo = g_lo * 8u;
+        sc_lo = (s0 >> sh_lo) & 63u;
+        mn_lo = (s1 >> sh_lo) & 63u;
+    } else {
+        uint sh_lo = (g_lo - 4u) * 8u;
+        sc_lo = ((s2 >> sh_lo) & 15u) | (((s0 >> (sh_lo + 6u)) & 3u) << 4u);
+        mn_lo = ((s2 >> (sh_lo + 4u)) & 15u) | (((s1 >> (sh_lo + 6u)) & 3u) << 4u);
+    }
+    {
+        uvec4 q_lo = packed & 0x0f0f0f0fu;
+        float dsc_lo = dm.x * float(sc_lo);
+        float dmn_lo = dm.y * float(mn_lo) * 0.5;
+        [[unroll]] for (uint g = 0u; g < MAX_NT; g += GROUP_NT) {
+            accum_nibble(q_lo, dsc_lo, dmn_lo, d_lo_off, qb_lo_off, g, nt, sums);
+        }
+    }
+
+    // High nibble pass across the same two activation groups, reusing packed weights.
+    uint g_hi = g_lo + 1u;
+    uint sc_hi, mn_hi;
+    if (c < 2u) {
+        uint sh_hi = g_hi * 8u;
+        sc_hi = (s0 >> sh_hi) & 63u;
+        mn_hi = (s1 >> sh_hi) & 63u;
+    } else {
+        uint sh_hi = (g_hi - 4u) * 8u;
+        sc_hi = ((s2 >> sh_hi) & 15u) | (((s0 >> (sh_hi + 6u)) & 3u) << 4u);
+        mn_hi = ((s2 >> (sh_hi + 4u)) & 15u) | (((s1 >> (sh_hi + 6u)) & 3u) << 4u);
+    }
+    {
+        uvec4 q_hi = (packed >> 4u) & 0x0f0f0f0fu;
+        float dsc_hi = dm.x * float(sc_hi);
+        float dmn_hi = dm.y * float(mn_hi) * 0.5;
+        [[unroll]] for (uint g = 0u; g < MAX_NT; g += GROUP_NT) {
+            accum_nibble(q_hi, dsc_hi, dmn_hi, d_hi_off, qb_hi_off, g, nt, sums);
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint local_row = tid / TPR;
+    uint lane_r = tid % TPR;
+    uint row = gl_WorkGroupID.x * ROWS + local_row;
+
+    uint blocks = p.ncols / 256u;
+    uint act_stride_w = blocks * 72u;
+    uint n_tok = p.n_tok;
+    uint wb = row * blocks;
+
+    for (uint t0 = 0u; t0 < n_tok; t0 += MAX_NT) {
+        uint nt = min(uint(MAX_NT), n_tok - t0);
+        uint total_w = nt * 72u;
+        float sums[MAX_NT];
+        [[unroll]] for (uint t = 0u; t < MAX_NT; ++t) sums[t] = 0.0;
+
+        for (uint b = 0u; b < blocks; ++b) {
+            uint b_off = b * 72u;
+            for (uint i = tid; i < total_w; i += TPR * ROWS) {
+                uint t = i / 72u;
+                uint off = i - t * 72u;
+                sx[i] = activations[(t0 + t) * act_stride_w + b_off + off];
+            }
+            barrier();
+
+            if (row < p.stride_d) {
+                uint base_v4 = (wb + b) * 9u;
+                uvec4 hdr = weights_v4[base_v4];
+                vec2 dm = unpackHalf2x16(hdr.x);
+                uint c0 = (lane_r >> 1) * 2u;
+                uint st = lane_r & 1u;
+                do_chunk(base_v4, dm, hdr.y, hdr.z, hdr.w, c0, st, nt, sums);
+                do_chunk(base_v4, dm, hdr.y, hdr.z, hdr.w, c0 + 1u, st, nt, sums);
+            }
+            if (b + 1u < blocks) barrier();
+        }
+
+        if (row < p.stride_d) {
+            [[unroll]] for (uint t = 0u; t < MAX_NT; ++t) {
+                if (t < nt) {
+                    float s = subgroupClusteredAdd(sums[t], TPR);
+                    if (lane_r == 0u) output_values[(t0 + t) * p.stride_d + row] = s;
+                }
+            }
+        }
+        if (t0 + MAX_NT < n_tok) barrier();
+    }
+}

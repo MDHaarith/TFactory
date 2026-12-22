@@ -86,6 +86,10 @@ Options parse(int argc, char** argv) {
                          "tfactory [--model GGUF] [--tokens N] [--metrics FILE] [--check] [--stock] \"prompt\" [\"prompt\" ...]\n"
                          "  serve  start OpenAI-compatible HTTP server at http://127.0.0.1:8080/v1\n"
                          "  chat   launch interactive chat (default when run with no arguments on a terminal)\n"
+                         "  rsi    tune, status, rollback, reset, chat or serve using a validated pruning profile\n"
+                         "Qwen3.5 terminal chat defaults to direct answers. Use --reasoning on --reasoning-budget 256 for limited thinking.\n"
+                         "--conversation selects Qwen3.5-0.8B Q8, 32K context and short probabilistic MTP drafts for chat/serve.\n"
+                         "--draft-lookup uses 8-token matches to propose up to 32 tokens for code edits in chat/serve (Qwen3.5, default draft prefix 16384).\n"
                          "--draft-vocab N uses the built-in MTP draft layer in chat/serve. Only proposals use a restricted vocabulary.\n"
                          "--fast-vocab N restricts output on single-vector Qwen3.5 projections to the first N and last 512 IDs (approximate, also for chat/serve).\n"
                          "--kv auto|f16|mixed|q8 selects KV format (allocates >= 15K / 15360 up to 32K).\n"
@@ -255,12 +259,12 @@ void run(const Options& opt) {
     double kvMiB = double(allocated)*weights.kvLayers*(ggml_row_size(key,weights.kvWidth)+ggml_row_size(value,weights.kvWidth))/1048576;
     TokenBatch batch(ctx.get());
     if (opt.check && !opt.prefix && std::getenv("TF_CHECK_COLUMNS")) {
-        auto gpu = makeContext(model.get(), 512, false, 1, key, value, 4);
+        auto gpu = makeContext(model.get(), 512, false, 1, key, value, 8);
         auto reference = load(opt.path, nullptr, weights.vocabSize);
-        auto cpu = makeContext(reference.get(), 512, true, 1, key, value, 4);
+        auto cpu = makeContext(reference.get(), 512, true, 1, key, value, 8);
         TokenBatch xb(gpu.get()), cb(cpu.get());
         int pos = 0;
-        for (int width : {2, 3, 4, 1}) {
+        for (int width : {2, 3, 4, 5, 6, 7, 8, 1}) {
             for (int j = 0; j < width; ++j, ++pos) {
                 const auto token = requests.front().prompt.at(pos);
                 xb.add(0, token, pos, true);
@@ -271,7 +275,7 @@ void run(const Options& opt) {
             for (int j = 0; j < width; ++j)
                 checkLogits(logits(cpu.get(), j), {logits(gpu.get(), j), size_t(weights.vocabSize)});
         }
-        std::cerr << "Verified all 10 output positions\n";
+        std::cerr << "Verified all 36 output positions\n";
         return;
     }
     Sampler sampler(nullptr, llama_sampler_free);
@@ -394,9 +398,19 @@ void run(const Options& opt) {
     bool stock = false;
     bool helpOnly = false;
     int prefix = 0, draftPrefix = 0;
+    bool lookup = false;
+    bool conversation = false;
     std::vector<std::string> userArgs;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
+        if (arg == "--conversation") {
+            conversation = true;
+            continue;
+        }
+        if (arg == "--draft-lookup") {
+            lookup = true;
+            continue;
+        }
         if (arg == "--draft-vocab") {
             if (++i == argc) throw std::runtime_error("Missing --draft-vocab value");
             draftPrefix = parsePrefix(argv[i]);
@@ -425,7 +439,8 @@ void run(const Options& opt) {
     };
 
     const char* home = std::getenv("HOME");
-    std::string modelPath = std::string(home ? home : ".") + "/models/Qwen3-0.6B-Q8_0.gguf";
+    std::string modelPath = std::string(home ? home : ".") +
+        (conversation ? "/models/Qwen3.5-0.8B-Q8_0.gguf" : "/models/Qwen3-0.6B-Q8_0.gguf");
     for (size_t i = 0; i + 1 < userArgs.size(); ++i) {
         if (userArgs[i] == "-m" || userArgs[i] == "--model") {
             modelPath = userArgs[i + 1];
@@ -438,12 +453,15 @@ void run(const Options& opt) {
         }
     } catch (...) {
     }
+    if (conversation && lookup)
+        throw std::runtime_error("--conversation and --draft-lookup select different draft strategies");
+    if ((lookup || conversation) && !draftPrefix) draftPrefix = 16384;
     if (draftPrefix) {
         if (!qwen35 || stock || prefix || hasFlag({"--spec-type", "--model-draft", "-md"}))
             throw std::runtime_error("--draft-vocab selects built-in Qwen3.5 MTP and requires full target vocabulary");
         if (setenv("TF_XE_DRAFT_PREFIX", std::to_string(draftPrefix).c_str(), 1))
             throw std::runtime_error("Cannot configure draft vocabulary");
-        userArgs.insert(userArgs.end(), {"--spec-type", "draft-mtp"});
+        userArgs.insert(userArgs.end(), {"--spec-type", lookup ? "ngram-simple,draft-mtp" : "draft-mtp"});
         std::cerr << "MTP proposal prefix " << draftPrefix << " plus 512 tail IDs, full vocabulary verification.\n";
     }
     configurePrefix(prefix, qwen35, stock);
@@ -457,19 +475,50 @@ void run(const Options& opt) {
             for (const auto& v : vals) args.push_back(v);
         };
         addDefault({"-m", "--model"}, {"-m", modelPath});
-        if (draftPrefix) addDefault({"--spec-draft-n-max"}, {"--spec-draft-n-max", "3"});
+        if (lookup) {
+            // Longer matches avoid proposing large blocks on common punctuation.
+            // llama.cpp verifies them with the target and falls back to MTP on a miss.
+            addDefault({"--spec-ngram-simple-size-n"}, {"--spec-ngram-simple-size-n", "8"});
+            addDefault({"--spec-ngram-simple-size-m"}, {"--spec-ngram-simple-size-m", "32"});
+        }
+        if (conversation)
+            addDefault({"--spec-draft-sampling"}, {"--spec-draft-sampling", "probabilistic"});
+        if (draftPrefix)
+            addDefault({"--spec-draft-n-max"}, {"--spec-draft-n-max", conversation ? "2" : "3"});
         addDefault({"-ngl", "--gpu-layers"}, {"-ngl", "99"});
         addDefault({"-fa", "--flash-attn"}, {"-fa", "on"});
-        addDefault({"-c", "--ctx-size"}, {"-c", std::to_string(minContext)});
+        addDefault({"-c", "--ctx-size"}, {"-c", std::to_string(conversation ? maxContext : minContext)});
         addDefault({"-t", "--threads"}, {"-t", "1"});
-        addDefault({"-tb", "--threads-batch"}, {"-tb", "4"});
+        // On Iris Xe the CPU workers and GPU draw from the same package.
+        // For interactive sessions avoid the empty warmup graph and keep
+        // a single CPU worker for both verification and draft batches.
+        const bool interactive = conversation && !serve;
+        addDefault({"-tb", "--threads-batch"}, {"-tb", interactive ? "1" : "4"});
+        if (interactive) {
+            addDefault({"--warmup", "--no-warmup"}, {"--no-warmup"});
+            addDefault({"--spec-draft-threads-batch", "-tbd", "--threads-batch-draft"},
+                       {"--spec-draft-threads-batch", "1"});
+        }
         // CPU workers share the laptop's package power budget with the GPU.
         if (!stock && !std::getenv("TF_XE_SPIN_WAIT") && !hasFlag({"--poll", "--poll-batch"})) {
             args.insert(args.end(), {"--poll", "0", "--poll-batch", "0"});
+            if (interactive && !hasFlag({"--spec-draft-poll", "--poll-draft",
+                                         "--spec-draft-poll-batch", "--poll-batch-draft"})) {
+                args.insert(args.end(), {"--spec-draft-poll", "0", "--spec-draft-poll-batch", "0"});
+            }
         }
         addDefault({"-ctk", "--cache-type-k"}, {"-ctk", defaultKv});
         addDefault({"-ctv", "--cache-type-v"}, {"-ctv", defaultKv});
-        addDefault({"-rea", "--reasoning"}, {"--reasoning", "auto"});
+        // The web UI chooses thinking per request. The terminal template otherwise
+        // enables unlimited reasoning even for a one-word greeting.
+        if (qwen35 && !serve) {
+            if (!std::getenv("LLAMA_ARG_REASONING") && !std::getenv("LLAMA_ARG_THINK_BUDGET") &&
+                !std::getenv("LLAMA_ARG_REASONING_EFFORT") && !std::getenv("LLAMA_ARG_CHAT_TEMPLATE_KWARGS") &&
+                !hasFlag({"--reasoning-budget", "--reasoning-effort", "--chat-template-kwargs"}))
+                addDefault({"-rea", "--reasoning"}, {"--reasoning", "off"});
+        } else {
+            addDefault({"-rea", "--reasoning"}, {"--reasoning", "auto"});
+        }
         addDefault({"--temp"}, {"--temp", "0.7"});
         addDefault({"--top-p"}, {"--top-p", "0.8"});
         addDefault({"--top-k"}, {"--top-k", "16"});
@@ -493,6 +542,9 @@ void run(const Options& opt) {
         setenv("TFACTORY_STOCK", "1", 1);
     } else {
         unsetenv("TFACTORY_STOCK");
+        const std::string vulkanBackend = std::string(TF_XE_LIB_DIR) + "/libggml-vulkan.so.1";
+        if (std::filesystem::exists(vulkanBackend))
+            setenv("GGML_BACKEND_PATH", vulkanBackend.c_str(), 0);
         const char* existing = std::getenv("LD_LIBRARY_PATH");
         std::string ld = TF_XE_LIB_DIR;
         if (existing && *existing) {
@@ -513,6 +565,13 @@ void run(const Options& opt) {
 
 int main(int argc, char** argv) try {
     unsetenv("TF_XE_DRAFT_PREFIX");
+    if (argc >= 2 && std::string_view(argv[1]) == "rsi") {
+        std::vector<char*> args{const_cast<char*>("python3"), const_cast<char*>(TF_RSI_PATH)};
+        args.insert(args.end(), argv + 2, argv + argc);
+        args.push_back(nullptr);
+        execvp(args.front(), args.data());
+        throw std::runtime_error("Unable to launch the Python 3 RSI controller");
+    }
     if ((argc == 1 && isatty(STDIN_FILENO)) ||
         (argc >= 2 && (std::string_view(argv[1]) == "serve" || std::string_view(argv[1]) == "chat"))) {
         const bool serve = argc >= 2 && std::string_view(argv[1]) == "serve";
@@ -522,9 +581,13 @@ int main(int argc, char** argv) try {
     if (options.stock) setenv("TFACTORY_STOCK", "1", 1);
     else unsetenv("TFACTORY_STOCK");
     llama_log_set([](ggml_log_level level, const char* message, void*) {
-        if (level == GGML_LOG_LEVEL_ERROR) std::cerr << message;
+        if (level == GGML_LOG_LEVEL_ERROR ||
+            std::string_view(message).find("active FFN pruning pipeline") != std::string_view::npos)
+            std::cerr << message;
     }, nullptr);
     llama_backend_init();
+    ggml_backend_load_all_from_path(TF_LLAMA_BIN_DIR);
+    ggml_backend_register(ggml_backend_vk_reg());
     run(options);
     llama_backend_free();
     return 0;

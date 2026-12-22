@@ -1,0 +1,32 @@
+[{"stream_name":"stdout","time":8.483534381,"data":"Accelerator: Tesla T4\n"}
+,{"stream_name":"stdout","time":13.984592812,"data":"Q8 GGUF verified: 7022eb55b046fed733c70e68c1331e73bcc81c28a74c72a31a64fd76393e050e\n"}
+,{"stream_name":"stderr","time":16.939192194,"data":"Traceback (most recent call last):\n"}
+,{"stream_name":"stderr","time":16.940379221,"data":"  File \"/kaggle/src/script.py\", line 691, in \u003cmodule\u003e\n"}
+,{"stream_name":"stderr","time":16.940399335,"data":"    main()\n"}
+,{"stream_name":"stderr","time":16.940403395,"data":"    ~~~~^^\n"}
+,{"stream_name":"stderr","time":16.940406521,"data":"  File \"/kaggle/src/script.py\", line 673, in main\n"}
+,{"stream_name":"stderr","time":16.940409723,"data":"    records = screen_20k(weights, 'cuda', out)\n"}
+,{"stream_name":"stderr","time":16.940412992,"data":"  File \"/usr/local/lib/python3.13/dist-packages/torch/utils/_contextlib.py\", line 124, in decorate_context\n"}
+,{"stream_name":"stderr","time":16.940416736,"data":"    return func(*args, **kwargs)\n"}
+,{"stream_name":"stderr","time":16.940419906,"data":"  File \"/kaggle/src/script.py\", line 388, in screen_20k\n"}
+,{"stream_name":"stderr","time":16.940423506,"data":"    eval_early_late('R1_grid', r1_pairs)\n"}
+,{"stream_name":"stderr","time":16.940426598,"data":"    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":16.940429766,"data":"  File \"/kaggle/src/script.py\", line 339, in eval_early_late\n"}
+,{"stream_name":"stderr","time":16.940433124,"data":"    x, c = layers(emb.repeat(len(part), 1, 1), weights, 0, 12, lvl, valid.repeat(len(part), 1))\n"}
+,{"stream_name":"stderr","time":16.940436651,"data":"           ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":16.940439989,"data":"  File \"/kaggle/src/script.py\", line 128, in layers\n"}
+,{"stream_name":"stderr","time":16.940443136,"data":"    x = x + mixer(norm(x, w['attn_norm.weight']), w, i, rope, valid)\n"}
+,{"stream_name":"stderr","time":16.940446591,"data":"            ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":16.940450061,"data":"  File \"/kaggle/src/script.py\", line 89, in mixer\n"}
+,{"stream_name":"stderr","time":16.94045375,"data":"    y = delta_parallel(q, k, v, g.transpose(1, 2), b_sig)\n"}
+,{"stream_name":"stderr","time":16.940457081,"data":"  File \"/kaggle/src/script.py\", line 59, in delta_parallel\n"}
+,{"stream_name":"stderr","time":16.940460372,"data":"    return ((q @ k.transpose(-1, -2)) * d) @ updates / math.sqrt(q.size(-1))\n"}
+,{"stream_name":"stderr","time":16.940463515,"data":"             ~~^~~~~~~~~~~~~~~~~~~~~\n"}
+,{"stream_name":"stderr","time":16.940467373,"data":"torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 894.00 MiB. GPU 0 has a total capacity of 14.56 GiB of which 832.81 MiB is free. Including non-PyTorch memory, this process has 13.75 GiB memory in use. Of the allocated memory 12.59 GiB is allocated by PyTorch, and 1.03 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)\n"}
+,{"stream_name":"stderr","time":21.454943176,"data":"/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":21.454977925,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":21.714057258,"data":"/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":21.71409229,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":22.553435884,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":24.83707738,"data":"[NbConvertApp] Writing 1636735 bytes to __results__.html\n"}
+]

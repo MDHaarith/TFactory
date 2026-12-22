@@ -1,0 +1,14 @@
+Kaggle v5 (mdhaarith/slingshot-qwen4-dflash2-dual-t4) - COMPLETE & VALID
+amp_dtype: torch.bfloat16
+seq_stats: {"n_val_seqs": 26, "n_train_seqs": 612, "n_val_toks_queued": 8563, "n_train_toks_queued": 140026}
+extract_summary: {"n_tokens": 120138, "n_train_tokens": 111575, "n_val_tokens": 8563, "n_seqs": 517, "n_embd": 2048, "n_vocab": 248320, "topk": 8, "tap_max_abs": 16.2269, "tap_nan": 0, "tap_inf": 0, "tap_clamped": 0, "elapsed_s": 625.29}
+chosen_base: {"name": "incoai", "causal_blk": true, "zero_shot_q4k_E_b4": 1.8333}
+zero_shot:
+  radixark_bidir: bf16(E_b4_u=1.75, E_b4_sel=1.7812, E_b8_sel=1.8542) quant(E_b4_u=1.7292, E_b4_sel=1.7917, E_b8_sel=1.8646, p1_p3_u=[0.4635, 0.3177, 0.2031], p1_p4_sel=[0.4844, 0.3021, 0.1823, 0.1458])
+  radixark_causal: bf16(E_b4_u=1.7656, E_b4_sel=1.7865, E_b8_sel=1.849) quant(E_b4_u=1.7552, E_b4_sel=1.776, E_b8_sel=1.849, p1_p3_u=[0.4792, 0.3177, 0.2083], p1_p4_sel=[0.474, 0.3177, 0.1771, 0.1042])
+  incoai_bidir: bf16(E_b4_u=1.776, E_b4_sel=1.8281, E_b8_sel=1.8958) quant(E_b4_u=1.7292, E_b4_sel=1.8021, E_b8_sel=1.8698, p1_p3_u=[0.474, 0.3177, 0.2135], p1_p4_sel=[0.4844, 0.3229, 0.1823, 0.125])
+  incoai_causal: bf16(E_b4_u=1.7708, E_b4_sel=1.8229, E_b8_sel=1.8958) quant(E_b4_u=1.7344, E_b4_sel=1.8333, E_b8_sel=1.9062, p1_p3_u=[0.4635, 0.3177, 0.2031], p1_p4_sel=[0.5052, 0.3281, 0.1979, 0.1198])
+variants:
+  5L_q2kalign_q4kqat (q4k, 600 steps, lr=5e-05, 378.7s): bf16_E_b4_sel=1.8073 quant_E_b4_u=1.776 quant_E_b4_sel=1.7865 quant_E_b8_sel=1.8438 p1_p3_u=[0.4948, 0.3333, 0.25] p1_p4_sel=[0.4948, 0.3385, 0.1927, 0.1458]
+  3L_distill_q4kqat (q4k, 600 steps, lr=8e-05, 371.6s): bf16_E_b4_sel=1.6458 quant_E_b4_u=1.5365 quant_E_b4_sel=1.6406 quant_E_b8_sel=1.651 p1_p3_u=[0.4167, 0.2396, 0.1562] p1_p4_sel=[0.4635, 0.2812, 0.0938, 0.0781]
+  5L_q2kalign_q2kffn_qat (q2k_ffn, 400 steps, lr=4e-05, 303.4s): bf16_E_b4_sel=1.8073 quant_E_b4_u=1.7812 quant_E_b4_sel=1.7969 quant_E_b8_sel=1.8646 p1_p3_u=[0.4948, 0.3385, 0.2396] p1_p4_sel=[0.4948, 0.3385, 0.1823, 0.1354]

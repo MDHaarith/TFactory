@@ -1,0 +1,14 @@
+Kaggle v4 (mdhaarith/slingshot-qwen4-dflash2-dual-t4) - INVALIDATED
+amp_dtype: torch.float16
+extract_summary: {"n_tokens": 100032, "n_train_tokens": 91469, "n_val_tokens": 8563, "n_seqs": 428, "n_embd": 2048, "n_vocab": 248320, "topk": 8, "elapsed_s": 530.943}
+root_cause_1: torch.float16 overflowed 65504 inside 5L DFlash2 forward -> NaN losses and E_b4=1.0 zero-shot
+root_cause_2: dump_q2k_taps.cpp omitted llama_set_embeddings_layer_inp_attn(ctx, true), extracting hc_stream_mean instead of attn_input
+zero_shot:
+  radixark_causal: bf16_E_b4_sel=1.0 q4k_E_b4_sel=1.0
+  radixark_bidir: bf16_E_b4_sel=1.0 q4k_E_b4_sel=1.0
+  incoai_causal: bf16_E_b4_sel=1.0 q4k_E_b4_sel=1.0
+  incoai_bidir: bf16_E_b4_sel=1.0 q4k_E_b4_sel=1.0
+variants:
+  5L_q2kalign_q4kqat: steps=450 train_sec=132.7 bf16_E_b4_sel=1.0 quant_E_b4_sel=1.0
+  3L_distill_q4kqat: steps=450 train_sec=114.5 bf16_E_b4_sel=1.0677 quant_E_b4_sel=1.0625
+  5L_q2kalign_q2kffn_qat: steps=300 train_sec=96.1 bf16_E_b4_sel=1.0 quant_E_b4_sel=1.0

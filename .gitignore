@@ -2,3 +2,6 @@ build/
 *.json
 *.spv
 *.inc
+__pycache__/
+*.pyc
+

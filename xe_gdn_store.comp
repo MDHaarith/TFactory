@@ -1,0 +1,47 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer KIn    { float k_in[];    };
+layout(binding = 1) readonly  buffer VIn    { float v_in[];    };
+layout(binding = 2) readonly  buffer GIn    { float g_in[];    };
+layout(binding = 3) readonly  buffer BIn    { float b_in[];    };
+layout(binding = 4) writeonly buffer SpkDst { float spk_dst[]; };
+layout(binding = 5) writeonly buffer SpvDst { float spv_dst[]; };
+layout(binding = 6) writeonly buffer SpgDst { float spg_dst[]; };
+layout(binding = 7) writeonly buffer SpbDst { float spb_dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_heads;
+    uint n_tok;
+    uint k_nb1_f;
+    uint k_nb2_f;
+    uint v_nb1_f;
+    uint v_nb2_f;
+    uint g_nb1_f;
+    uint g_nb2_f;
+    uint b_nb1_f;
+    uint b_nb2_f;
+    uint k_off_f;
+    uint v_off_f;
+    uint spk_off_f;
+    uint spv_off_f;
+    uint spg_off_f;
+    uint spb_off_f;
+};
+
+void main() {
+    const uint h   = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint lid = gl_LocalInvocationID.x;
+
+    const uint dst_idx = (t * n_heads + h) * 128u + lid;
+    spk_dst[spk_off_f + dst_idx] = k_in[k_off_f + t * k_nb2_f + h * k_nb1_f + lid];
+    spv_dst[spv_off_f + dst_idx] = v_in[v_off_f + t * v_nb2_f + h * v_nb1_f + lid];
+
+    if (lid == 0u) {
+        const uint gb_idx = t * n_heads + h;
+        spg_dst[spg_off_f + gb_idx] = g_in[t * g_nb2_f + h * g_nb1_f];
+        spb_dst[spb_off_f + gb_idx] = b_in[t * b_nb2_f + h * b_nb1_f];
+    }
+}

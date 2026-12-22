@@ -1,0 +1,41 @@
+run_dir	status	decode_tps	E	T_ms	prefill_pps	pkg_c	gold_mis	detail	location
+ab-notie-1797924789104919510	FAIL							DF2_DIVERGENCE index=15 round=4 row=1 pending=271 got=36337 expected=43447 logit=21.600708 expected_logit=21.4760284 proposals=32,43447,3070,	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ab-notie-1797924789104919510
+ord1-b1-1797877697649980491	ABORT							memory_stalls_psi_some_avg10=1.31	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b1-1797877697649980491
+ord1-b1-1797877817017954188	ABORT							sustained_thermal_throttle_6x@33.15s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b1-1797877817017954188
+ord1-b1-1797878035785542493	ABORT							sustained_swap_3x_in=0.0MiBs_out=16.2MiBs@6.09s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b1-1797878035785542493
+ord1-b1-1797878103308717446	UNTESTED	11.74	1.000	85.20	35.33	94	-1		KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b1-1797878103308717446
+ord1-b1-1797924658747119610	ABORT							sustained_swap_3x_in=0.0MiBs_out=41.1MiBs@6.09s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b1-1797924658747119610
+ord1-b1-1797924675600429229	ABORT							sustained_swap_3x_in=0.1MiBs_out=16.4MiBs@11.21s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b1-1797924675600429229
+ord1-b1-1797924710694696945	UNTESTED	12.52	1.000	79.90	37.69	90	-1	none	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b1-1797924710694696945
+ord1-b4-1797876278009101662	ABORT							memory_stalls_or_missing_psi	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797876278009101662
+ord1-b4-1797876490822196633	ABORT							memory_stalls_psi_some_avg10=1.44	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797876490822196633
+ord1-b4-1797876705931193446	ABORT							memory_stalls_psi_some_avg10=1.63	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797876705931193446
+ord1-b4-1797878954557295823	ABORT							cgroup_memory_event_high_delta=179@7.14s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797878954557295823
+ord1-b4-1797879063894951220	FAIL							DF2_DIVERGENCE index=15 round=14 row=0 pending=32 got=36337 expected=43447 logit=21.832325 expected_logit=21.3636417 proposals=	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797879063894951220
+ord1-b4-1797879163212010688	ABORT								ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797879163212010688
+ord1-b4-1797879202957676065	FAIL							DF2_DIVERGENCE index=24 round=22 row=0 pending=424 got=10480 expected=2972 logit=21.8428288 expected_logit=21.6630745 proposals=	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797879202957676065
+ord1-b4-1797879245970756830	ABORT							sustained_swap_3x_in=0.0MiBs_out=22.4MiBs@12.20s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797879245970756830
+ord1-b4-1797879274997088898	ABORT							pkg_temp_95C>=95C@32.67s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797879274997088898
+ord1-b4-1797879318808827741	PASS	12.58	1.045	83.10	40.19	94	0	tiny	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b4-1797879318808827741
+ord1-b4-1797879631222479528	PASS	11.81	1.917	162.26	37.98	87	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b4-1797879631222479528
+ord1-b4-1797879680675593838	FAIL							DF2_DIVERGENCE index=24 round=11 row=1 pending=1892 got=10480 expected=2972 logit=21.7202644 expected_logit=20.6346474 proposals=424,348,3288,	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797879680675593838
+ord1-b4-1797880128784159068	PASS	10.94	1.917	175.13	36.88	86	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b4-1797880128784159068
+ord1-b4-1797880446882878036	PASS	14.72	2.300	156.21	37.27	87	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b4-1797880446882878036
+ord1-b4-1797880487913109765	PASS	14.65	2.300	157.00	36.96	89	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b4-1797880487913109765
+ord1-b4-1797924439736588772	FAIL							DF2_DIVERGENCE index=11 round=3 row=1 pending=550 got=14204 expected=6557 logit=21.8850441 expected_logit=21.7830849 proposals=561,6557,4374,	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797924439736588772
+ord1-b4-1797924626124988734	ABORT							pkg_temp_95C>=95C@20.41s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797924626124988734
+ord1-b4-1797924747011341092	FAIL							DF2_DIVERGENCE index=11 round=3 row=1 pending=550 got=14204 expected=6557 logit=21.8850441 expected_logit=21.7830849 proposals=561,6557,4374,	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-1797924747011341092
+ord1-b4-1797924966089782838	PASS	16.93	2.556	150.93	34.52	92	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b4-1797924966089782838
+ord1-b4-fullq4k-1797881603260857122	ABORT							sustained_swap_3x_in=0.0MiBs_out=79.2MiBs@6.22s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-fullq4k-1797881603260857122
+ord1-b4-fullq4k32k-1797881662662700309	ABORT							sustained_swap_3x_in=0.0MiBs_out=72.7MiBs@6.10s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b4-fullq4k32k-1797881662662700309
+ord1-b8-1797879782144405386	ABORT							pkg_temp_95C>=95C@32.55s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord1-b8-1797879782144405386
+ord1-b8-1797879975954664974	PASS	7.09	2.091	294.86	37.74	82	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b8-1797879975954664974
+ord1-b8-1797880193159785718	PASS	9.75	2.091	214.34	35.14	94	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/ord1-b8-1797880193159785718
+ord2-b4-1797879733204302025	ABORT							pkg_temp_95C>=95C@35.60s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/ord2-b4-1797879733204302025
+pass-incoai-b4-1797924826469881222	PASS	15.65	2.300	146.95	35.60	88	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/pass-incoai-b4-1797924826469881222
+pass-v5-3l-q4kqat-b4-1797924908280262411	ABORT							pkg_temp_95C>=95C@28.49s	ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/pass-v5-3l-q4kqat-b4-1797924908280262411
+pass-v5-5l-q2kffn-b4-1797924867465528532	PASS	15.54	2.300	147.98	35.97	93	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/pass-v5-5l-q2kffn-b4-1797924867465528532
+pass-v5-5l-q4kqat-b4-1797924886708166139	PASS	16.15	2.300	142.41	38.52	93	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/pass-v5-5l-q4kqat-b4-1797924886708166139
+prof-b4-1797880254845862169	ABORT								ARCHIVED:/home/mdhaarith/.cache/q4xe/archive/slingshot_lab_failed_20261222/prof-b4-1797880254845862169
+prof-b4-1797880268317662080	PASS	11.82	2.200	186.17	36.00	80	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/prof-b4-1797880268317662080
+prof-b4-new-1797881321312335900	PASS	11.29	2.750	243.59	21.56	81	0	dflash	KEPT:/home/mdhaarith/.cache/q4xe/slingshot_lab_build/prof-b4-new-1797881321312335900
